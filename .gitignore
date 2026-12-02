@@ -1092,3 +1092,14 @@ research/learn_infer_only/experiments/end_to_end/private_ema/encrypted_successor
 *.ssh_config
 /scratchpad/
 /vendor/
+
+# Local scratch build artifacts, traces, audit outputs, and standalone lockfiles
+/notes/*/binding/build/
+/notes/*/watch/
+*.npz
+/research/learn_infer_only/experiments/end_to_end/journal/results/signer_route_001/
+/research/learn_infer_only/experiments/end_to_end/journal/results/verified_route_001/
+/research/scp_constellation_dossier_2026_11_22.md
+/research/wave11_frontier_upgrades_2026_11_22/formal_calculus/*_audit_raw.txt
+/research/wave11_frontier_upgrades_2026_11_22/zkhem_v2_closure/Cargo.lock
+/research/wave11_frontier_upgrades_2026_11_22/zkhem_v2_closure/audit/

@@ -1958,3 +1958,40 @@ axiom pins, 0 `sorry`); upstream `uiuc-kang-lab/zkTransformer` (`main` @ `55344d
   `RMSReciprocal` sign, `ScaleDown` mod-`p` quotient wrap) and unblinded `KZH-3` openings reinforce
   `gptoss-int v0`'s canonical integer division (`ao * den + rem = num`, `0 ≤ rem < den`) and registry-bound
   weights.
+
+## 10. Dec 1–2, 2026 Breakthroughs: `ZK1` `128.83b` QROM Closed, `16.67 s` Continual-GDN, and `0 B` HBM-Spill `libtpu` Mosaic Kernels
+
+- ✅ **`qwen35audit` `ZK1` Closed at `128.83b` QROM (`ab7002ba`, 2026-12-01).**
+  `[EXECUTED]` Upgraded `Full24LayerQwen35Receipt` (`18` GDN + `6` GQA + `49` `RMSNorm` + `248,320`-vocab tied
+  `lm_head`) to `Ext10 = BabyBear[X]/(X^10 - 11)` (`|Ext10| = P^10 ≈ 2^309.069`), `50`-byte `cSHAKE256` `Digest400`
+  salted Merkle multiproofs, dual-pole `D1b` LogUp (`> 194`b collision bound), and progressive shift-batched
+  Johnson-radius WHIR across `4` joint online matrices + public weight tree (`notes/w10-qwen35-all-24-layers-whir-weld.md`):
+  - Composed union RBR **`267.652` bits** (worst single round `269.202` bits, `k = 480 < 512`), `[CDHZ25]` compiled
+    QROM security **`128.825` bits** (`>= 128`b closed), classical security **`198.999` bits**.
+  - Canonical wire receipt **`2,491,203 B` (`2,432.82 KiB`, `-35.59%` vs. `3,867,720 B`)**, standalone 24-layer
+    verification **`38.10 ms`** (`3.5×` faster than `134.00 ms` `Ext4`), exact top-1 `f32` parity (`" Paris"`), and
+    **`10/10` layer-tamper falsifiers rejected**.
+  - `[EXECUTED]` Mechanized in Lean `4.35.0` (`research/zk1_composed_rbr_qrom_2026_12_01/Zk1ComposedSoundness.lean`,
+    `881` lines, `0 sorry`, `0` custom axioms, `0 native_decide`, `16` `#guard_msgs` `#print axioms` pins, `4` refutation teeth).
+
+- ✅ **Batched Continual-GDN (`16.67 s` Adapt Step) & `WhirPcs61` `Ext5` QROM-128 (`67b614d6`, 2026-12-01).**
+  `[EXECUTED]` Added `PdBatchSuccinctProof`, `CustodianParty::partial_decrypt_ct3_batch_checked`,
+  `ThreeCustodianCluster::e2s_ct3_batch`, and `s2e_encrypt_slots_batch` (`native/darkvfhe/src/dark_gdn.rs`) with
+  cached key NTTs (zeroized on drop), atomic pre-secret C8 handle verification across all `M` ciphertexts, and folded
+  `M`-head `R_PD` openings into one `CommittedMatrixPcs` commitment + shared `MonolithicC5` `D1b` LogUp proof + single
+  `key_pcs` opening per custodian:
+  - Cuts `16×128×128` (`N = 8192`) continual-GDN Adapt Ep1 step time **`3.99×`** (`66.50 s → 16.67 s`) and E2S/S2E
+    crossings **`9.91×`** (`58.60 s → 5.91 s`).
+  - Upgrades `WhirCommittedPcs61Ext5` (`Ext5 = GF(qp[0])[X]/(X^5 - 3)` / `X^5 - X - 5`, `Digest400` SHA-512/400 salted
+    Merkle trees, `blow = 8`, `t_queries = 186` → **`266.41`b RBR / `133.20`b QROM**) and `ContinualWhirStateBundle` v3
+    (`>= 265`b RBR / `>= 128`b QROM, **`134 ms`** verify, **`809 KiB`**).
+
+- ✅ **`0 B` HBM-Spill `libtpu` `v5e`/`v6e` 30-Bit Matrix-FHE & `Ext5` Sumcheck Mosaic Kernels (`aa2377b9`, `a4fc0d80`, 2026-12-01).**
+  `[EXECUTED]` Implemented and bit-exact verified (`0` mismatches under `interpret=True` against arbitrary-precision
+  Python integer references) planar 30-bit Gentry–Lee / `C_127^(7)` Matrix-FHE and `Ext5` sumcheck Pallas/Mosaic kernels
+  (`c127_gl_gemm30`, `c127_hoisted_ks30`, `sumcheck_fp61_ext5`, `gemm_pt30`, `ct_ct_tensor30`, `bat_wdft30`, `switch_big30`):
+  - Deviceless `libtpu` AOT compilation (`v5e:1x1` and `v6e:1x1`, archived in
+    `notes/tpu-perf/results/tpu_matrix_fhe_30bit.json` and `notes/tpu-perf/results/static/`) achieves **`0 B` HBM spills**
+    on every Pallas/Mosaic kernel (eliminating up to `7.54 GiB` of XLA HBM spills; `97.4%–98.7%` MXU utilization on
+    `c127_gl_gemm30` and `100%` MXU utilization on `c127_hoisted_ks30` and `sumcheck_fp61_ext5`). Figures are deviceless
+    AOT compiler reports, not physical TPU wall-clock measurements.
