@@ -1084,3 +1084,11 @@ research/learn_infer_only/experiments/end_to_end/private_ema/encrypted_successor
 /research/vfhe_2026_09_08/whole_rescale_runtime/results/run001/chunk003/proof.bin
 /research/vfhe_2026_09_08/whole_rescale_runtime/results/run001/chunk004/proof.bin
 /research/vfhe_2026_09_08/whole_rescale_runtime/results/run001/chunk005/proof.bin
+
+# Transient process, log, SSH config, scratchpad, and vendored artifacts
+*.pid
+*.stderr.txt
+*.stdout.jsonl
+*.ssh_config
+/scratchpad/
+/vendor/
