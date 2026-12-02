@@ -21,8 +21,20 @@
 
 use crate::FastPrime61;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub const DIGEST400_LEN: usize = 50;
+/// 400-bit (`50`-byte) `SHA-512/400` Merkle & commitment digest (`>= 133.33`-bit `[BHT98]`/`[CDHZ25]` QROM collision resistance, `>= 400`-bit preimage).
+pub type Digest400 = [u8; DIGEST400_LEN];
+
+#[inline]
+pub fn finalize_sha512_400(h: Sha512) -> Digest400 {
+    let full: [u8; 64] = h.finalize().into();
+    let mut out = [0u8; DIGEST400_LEN];
+    out.copy_from_slice(&full[..DIGEST400_LEN]);
+    out
+}
 
 /// Default ledger column count: `t_cols = 312` (`> T_LEDGER = 309`), giving:
 /// - Unique Decoding (`delta_UD = (1 - 1/4)/2 = 3/8`): `(5/8)^312 = 2^{-211.56}`
@@ -205,6 +217,311 @@ impl Ext3Field {
 
     /// Evaluate `eq_le(z, x)` table over `{0, 1}^k` in little-endian bit order (`idx = sum_{b=0}^{k-1} 2^b x_b`).
     pub fn build_eq_le(&self, z: &[Ext3]) -> Vec<Ext3> {
+        if z.len() >= 12 {
+            let lo = 10usize;
+            let eq_lo = self.build_eq_le(&z[..lo]);
+            let eq_hi = self.build_eq_le(&z[lo..]);
+            let lo_len = 1usize << lo;
+            let mut out = vec![[0u64; 3]; 1usize << z.len()];
+            out.par_chunks_mut(lo_len)
+                .zip(eq_hi.par_iter())
+                .for_each(|(dst, &eh)| {
+                    for (slot, &el) in dst.iter_mut().zip(eq_lo.iter()) {
+                        *slot = self.mul(eh, el);
+                    }
+                });
+            return out;
+        }
+        let mut v = vec![self.one()];
+        let one = self.one();
+        for &zk in z.iter().rev() {
+            let om = self.sub(one, zk);
+            let mut next = Vec::with_capacity(v.len() * 2);
+            for &val in &v {
+                next.push(self.mul(val, om));
+                next.push(self.mul(val, zk));
+            }
+            v = next;
+        }
+        v
+    }
+}
+
+/// Element of quintic extension field `F_{p^5} = F_p[u] / (u^5 - c1 * u - c0)` (`|F_{p^5}| > 2^{304.99}`).
+pub type Ext5 = [u64; 5];
+
+/// Deterministic quintic extension arithmetic `F_p[u] / (u^5 - c1 * u - c0)` for any 61-bit prime `p`.
+/// - When `p == 1 (mod 5)` (such as `qp[0] = 2^61 - 376,831`), selects pure binomial `X^5 - xi` (`c1 = 0`,
+///   preferring `xi = 3` by Serret's criterion `xi^((p-1)/5) != 1 mod p`) with 4-mul diagonal Frobenius
+///   and single-pass `u128` 5-limb reduction (`5` `red128`s per full 305-bit quintic multiplication!).
+/// - When `p != 1 (mod 5)`, automatically falls back to `X^5 - X - 5` (`c1 = 1, c0 = 5`, or the first
+///   Rabin-irreducible `X^5 - c1 * X - c0`).
+#[derive(Clone, Copy, Debug)]
+pub struct Ext5Field {
+    pub fp: FastPrime61,
+    pub c0: u64,
+    pub c1: u64,
+    frob1_basis: [Ext5; 4],
+}
+
+impl Ext5Field {
+    pub fn new(fp: FastPrime61) -> Self {
+        let p = fp.p;
+        if (p - 1).is_multiple_of(5) {
+            // Try `xi = 3` first (canonical pure binomial `X^5 - 3` over `qp[0]`), then small integers:
+            for xi in std::iter::once(3u64).chain(2..256u64) {
+                if xi >= p {
+                    continue;
+                }
+                if fp.pow(xi, (p - 1) / 5) != 1 {
+                    if let Some(ef) = Self::try_build(fp, xi, 0) {
+                        return ef;
+                    }
+                }
+            }
+        }
+        // Fallback when `p != 1 (mod 5)`: try `X^5 - X - 5` first, then lexicographic `(c1, c0)`:
+        if 5 < p {
+            if let Some(ef) = Self::try_build(fp, 5, 1) {
+                return ef;
+            }
+        }
+        for c1 in 1..16u64 {
+            for c0 in 1..256u64 {
+                if c1 < p && c0 < p {
+                    if let Some(ef) = Self::try_build(fp, c0, c1) {
+                        return ef;
+                    }
+                }
+            }
+        }
+        panic!("failed to find irreducible quintic over F_{p}");
+    }
+
+    fn try_build(fp: FastPrime61, c0: u64, c1: u64) -> Option<Self> {
+        let mut cand = Ext5Field {
+            fp,
+            c0,
+            c1,
+            frob1_basis: [[0; 5]; 4],
+        };
+        let u: Ext5 = [0, 1, 0, 0, 0];
+        let u_p = cand.pow(u, fp.p);
+        let diff1 = cand.sub(u_p, u);
+        if diff1 == [0; 5] {
+            return None;
+        }
+        // Rabin irreducibility for prime degree 5:
+        // P(X) is irreducible over F_p iff gcd(X^p - X, P) == 1, gcd(X^{p^2} - X, P) == 1, and X^{p^5} == X mod P.
+        let p_poly = vec![fp.neg(c0), fp.neg(c1), 0, 0, 0, 1];
+        if Ext3Field::poly_gcd_deg(&fp, p_poly.clone(), diff1.to_vec()) != 0 {
+            return None;
+        }
+        let u_p2 = cand.pow(u_p, fp.p);
+        let diff2 = cand.sub(u_p2, u);
+        if diff2 == [0; 5] || Ext3Field::poly_gcd_deg(&fp, p_poly, diff2.to_vec()) != 0 {
+            return None;
+        }
+        // Populate Frobenius basis `(u^k)^p = (u^p)^k` for k = 1..=4:
+        let u_p_sq = cand.mul(u_p, u_p);
+        let u_p_cu = cand.mul(u_p_sq, u_p);
+        let u_p_qu = cand.mul(u_p_cu, u_p);
+        cand.frob1_basis = [u_p, u_p_sq, u_p_cu, u_p_qu];
+
+        // Verify exact Frobenius order 5 (`frob^5(u) == u`):
+        let f2 = cand.frob(u_p);
+        let f3 = cand.frob(f2);
+        let f4 = cand.frob(f3);
+        let f5 = cand.frob(f4);
+        if f5 != u {
+            return None;
+        }
+        Some(cand)
+    }
+
+    #[inline(always)]
+    pub fn zero(&self) -> Ext5 {
+        [0, 0, 0, 0, 0]
+    }
+
+    #[inline(always)]
+    pub fn one(&self) -> Ext5 {
+        [1, 0, 0, 0, 0]
+    }
+
+    #[inline(always)]
+    pub fn from_base(&self, x: u64) -> Ext5 {
+        [if x >= self.fp.p { x % self.fp.p } else { x }, 0, 0, 0, 0]
+    }
+
+    #[inline(always)]
+    pub fn add(&self, a: Ext5, b: Ext5) -> Ext5 {
+        [
+            self.fp.add(a[0], b[0]),
+            self.fp.add(a[1], b[1]),
+            self.fp.add(a[2], b[2]),
+            self.fp.add(a[3], b[3]),
+            self.fp.add(a[4], b[4]),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn sub(&self, a: Ext5, b: Ext5) -> Ext5 {
+        [
+            self.fp.sub(a[0], b[0]),
+            self.fp.sub(a[1], b[1]),
+            self.fp.sub(a[2], b[2]),
+            self.fp.sub(a[3], b[3]),
+            self.fp.sub(a[4], b[4]),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn neg(&self, a: Ext5) -> Ext5 {
+        [
+            self.fp.neg(a[0]),
+            self.fp.neg(a[1]),
+            self.fp.neg(a[2]),
+            self.fp.neg(a[3]),
+            self.fp.neg(a[4]),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn scale(&self, a: Ext5, s: u64) -> Ext5 {
+        [
+            self.fp.mul(a[0], s),
+            self.fp.mul(a[1], s),
+            self.fp.mul(a[2], s),
+            self.fp.mul(a[3], s),
+            self.fp.mul(a[4], s),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn mul(&self, a: Ext5, b: Ext5) -> Ext5 {
+        let fp = &self.fp;
+        let (a0, a1, a2, a3, a4) = (
+            a[0] as u128,
+            a[1] as u128,
+            a[2] as u128,
+            a[3] as u128,
+            a[4] as u128,
+        );
+        let (b0, b1, b2, b3, b4) = (
+            b[0] as u128,
+            b[1] as u128,
+            b[2] as u128,
+            b[3] as u128,
+            b[4] as u128,
+        );
+        if self.c1 == 0 && self.c0 <= 7 {
+            // Fast path for pure small binomial `u^5 = c0` (e.g. `u^5 = 3` over `qp[0]`):
+            // Max coefficient sum is `(1 + 4 * 7) * 2^122 = 29 * 2^122 < 2^127 < u128::MAX`!
+            let xi = self.c0 as u128;
+            let s0 = a0 * b0 + xi * (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1);
+            let s1 = (a0 * b1 + a1 * b0) + xi * (a2 * b4 + a3 * b3 + a4 * b2);
+            let s2 = (a0 * b2 + a1 * b1 + a2 * b0) + xi * (a3 * b4 + a4 * b3);
+            let s3 = (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) + xi * (a4 * b4);
+            let s4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+            return [
+                fp.red128(s0),
+                fp.red128(s1),
+                fp.red128(s2),
+                fp.red128(s3),
+                fp.red128(s4),
+            ];
+        }
+
+        let d0 = fp.red128(a0 * b0) as u128;
+        let d1 = fp.red128(a0 * b1 + a1 * b0) as u128;
+        let d2 = fp.red128(a0 * b2 + a1 * b1 + a2 * b0) as u128;
+        let d3 = fp.red128(a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) as u128;
+        let d4 = fp.red128(a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0) as u128;
+        let d5 = fp.red128(a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1) as u128;
+        let d6 = fp.red128(a2 * b4 + a3 * b3 + a4 * b2) as u128;
+        let d7 = fp.red128(a3 * b4 + a4 * b3) as u128;
+        let d8 = fp.red128(a4 * b4) as u128;
+
+        // Reduce u^8..u^5 via u^5 = c1*u + c0:
+        let c0 = self.c0 as u128;
+        let c1 = self.c1 as u128;
+        let r4 = fp.red128(d4 + d8 * c1);
+        let r3 = fp.red128(d3 + d8 * c0 + d7 * c1);
+        let r2 = fp.red128(d2 + d7 * c0 + d6 * c1);
+        let r1 = fp.red128(d1 + d6 * c0 + d5 * c1);
+        let r0 = fp.red128(d0 + d5 * c0);
+        [r0, r1, r2, r3, r4]
+    }
+
+    /// Frobenius automorphism `x -> x^p` in `F_{p^5}` (`4` base muls when `c1 == 0`).
+    #[inline]
+    pub fn frob(&self, x: Ext5) -> Ext5 {
+        if self.c1 == 0 {
+            [
+                x[0] % self.fp.p,
+                self.fp.mul(x[1], self.frob1_basis[0][1]),
+                self.fp.mul(x[2], self.frob1_basis[1][2]),
+                self.fp.mul(x[3], self.frob1_basis[2][3]),
+                self.fp.mul(x[4], self.frob1_basis[3][4]),
+            ]
+        } else {
+            let mut acc = self.from_base(x[0]);
+            for (k, &xk) in x.iter().enumerate().skip(1) {
+                if xk != 0 {
+                    acc = self.add(acc, self.scale(self.frob1_basis[k - 1], xk));
+                }
+            }
+            acc
+        }
+    }
+
+    pub fn pow(&self, mut base: Ext5, mut exp: u64) -> Ext5 {
+        let mut acc = self.one();
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = self.mul(acc, base);
+            }
+            base = self.mul(base, base);
+            exp >>= 1;
+        }
+        acc
+    }
+
+    /// Multiplicative inverse in `F_{p^5}^*` via Galois Norm `x^{-1} = (x^p * x^{p^2} * x^{p^3} * x^{p^4}) / Norm(x)`.
+    pub fn inv(&self, x: Ext5) -> Ext5 {
+        assert!(x != [0, 0, 0, 0, 0], "Ext5 division by zero");
+        let x1 = self.frob(x);
+        let x2 = self.frob(x1);
+        let x3 = self.frob(x2);
+        let x4 = self.frob(x3);
+        let conj = self.mul(self.mul(x1, x2), self.mul(x3, x4));
+        let norm_ext = self.mul(x, conj);
+        debug_assert_eq!(norm_ext[1], 0);
+        debug_assert_eq!(norm_ext[2], 0);
+        debug_assert_eq!(norm_ext[3], 0);
+        debug_assert_eq!(norm_ext[4], 0);
+        let inv_norm = self.fp.inv(norm_ext[0]);
+        self.scale(conj, inv_norm)
+    }
+
+    /// Evaluate `eq_le(z, x)` table over `{0, 1}^k` in little-endian bit order (`idx = sum_{b=0}^{k-1} 2^b x_b`).
+    pub fn build_eq_le(&self, z: &[Ext5]) -> Vec<Ext5> {
+        if z.len() >= 12 {
+            let lo = 10usize;
+            let eq_lo = self.build_eq_le(&z[..lo]);
+            let eq_hi = self.build_eq_le(&z[lo..]);
+            let lo_len = 1usize << lo;
+            let mut out = vec![[0u64; 5]; 1usize << z.len()];
+            out.par_chunks_mut(lo_len)
+                .zip(eq_hi.par_iter())
+                .for_each(|(dst, &eh)| {
+                    for (slot, &el) in dst.iter_mut().zip(eq_lo.iter()) {
+                        *slot = self.mul(eh, el);
+                    }
+                });
+            return out;
+        }
         let mut v = vec![self.one()];
         let one = self.one();
         for &zk in z.iter().rev() {
@@ -741,6 +1058,157 @@ impl PcsTranscript {
     }
 }
 
+/// 512-bit-state (`Sha512`) Fiat–Shamir transcript supporting `Digest400` roots and quintic `Ext5` challenges
+/// (`>= 256`-bit classical / `>= 170`-bit QROM transcript state capacity, `>= 266`-bit RBR!).
+#[derive(Clone)]
+pub struct PcsTranscript512 {
+    state: [u8; 64],
+}
+
+impl PcsTranscript512 {
+    pub fn new(domain_tag: &str, p: u64, root: &[u8], context: &[u8]) -> Self {
+        let mut h = Sha512::new();
+        h.update(b"DARKVFHE_SUCCINCT_PCS_EXT5_V3|");
+        h.update((domain_tag.len() as u64).to_le_bytes());
+        h.update(domain_tag.as_bytes());
+        h.update(p.to_le_bytes());
+        h.update((root.len() as u64).to_le_bytes());
+        h.update(root);
+        h.update((context.len() as u64).to_le_bytes());
+        h.update(context);
+        PcsTranscript512 {
+            state: h.finalize().into(),
+        }
+    }
+
+    pub fn absorb_bytes(&mut self, data: &[u8]) {
+        let mut h = Sha512::new();
+        h.update(self.state);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+        self.state = h.finalize().into();
+    }
+
+    pub fn absorb_u64s(&mut self, vals: &[u64]) {
+        let mut h = Sha512::new();
+        h.update(self.state);
+        h.update((vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            h.update(v.to_le_bytes());
+        }
+        self.state = h.finalize().into();
+    }
+
+    pub fn absorb_digest400(&mut self, dig: &Digest400) {
+        let mut h = Sha512::new();
+        h.update(self.state);
+        h.update(b"D400|");
+        h.update(dig);
+        self.state = h.finalize().into();
+    }
+
+    pub fn absorb_ext5(&mut self, x: &Ext5) {
+        let mut buf = [0u8; 40];
+        for (i, &v) in x.iter().enumerate() {
+            buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut h = Sha512::new();
+        h.update(self.state);
+        h.update(buf);
+        self.state = h.finalize().into();
+    }
+
+    pub fn absorb_poly5(&mut self, tag: &str, poly: &[Ext5]) {
+        let mut h = Sha512::new();
+        h.update(self.state);
+        h.update(tag.as_bytes());
+        h.update((poly.len() as u64).to_le_bytes());
+        for c in poly {
+            for &v in c {
+                h.update(v.to_le_bytes());
+            }
+        }
+        self.state = h.finalize().into();
+    }
+
+    /// Unbiased rejection-sampled squeeze in `F_p` (`0` modular bias!).
+    pub fn squeeze_fp(&mut self, fp: &FastPrime61, tag: u64) -> u64 {
+        let mut sub = 0u64;
+        loop {
+            let mut h = Sha512::new();
+            h.update(self.state);
+            h.update(b"FP512|");
+            h.update(tag.to_le_bytes());
+            h.update(sub.to_le_bytes());
+            let out: [u8; 64] = h.finalize().into();
+            if sub == 0 {
+                self.state = out;
+            }
+            for &ch in out.as_chunks::<8>().0 {
+                let cand = u64::from_le_bytes(ch) & ((1u64 << 61) - 1);
+                if cand < fp.p {
+                    return cand;
+                }
+            }
+            sub += 1;
+        }
+    }
+
+    /// Unbiased uniform squeeze in `Ext5 = F_{p^5}` (`|Ext5| > 2^{304.99}`).
+    pub fn squeeze_ext5(&mut self, ef: &Ext5Field, tag: u64) -> Ext5 {
+        [
+            self.squeeze_fp(&ef.fp, tag.wrapping_mul(8)),
+            self.squeeze_fp(&ef.fp, tag.wrapping_mul(8).wrapping_add(1)),
+            self.squeeze_fp(&ef.fp, tag.wrapping_mul(8).wrapping_add(2)),
+            self.squeeze_fp(&ef.fp, tag.wrapping_mul(8).wrapping_add(3)),
+            self.squeeze_fp(&ef.fp, tag.wrapping_mul(8).wrapping_add(4)),
+        ]
+    }
+
+    pub fn fork_sub(&self, label: &str, idx: u64) -> Self {
+        let mut h = Sha512::new();
+        h.update(self.state);
+        h.update(b"SUB512|");
+        h.update(label.as_bytes());
+        h.update(idx.to_le_bytes());
+        PcsTranscript512 {
+            state: h.finalize().into(),
+        }
+    }
+
+    /// Unbiased rejection-sampled distinct indices in `[0, npts)` without replacement (`0` modulo bias!).
+    pub fn squeeze_distinct_cols(&mut self, t_cols: usize, npts: usize) -> Vec<usize> {
+        assert!(t_cols <= npts);
+        let mut out = Vec::with_capacity(t_cols);
+        let mut seen = HashMap::with_capacity(t_cols * 2);
+        let npts_u64 = npts as u64;
+        let limit = (u64::MAX / npts_u64) * npts_u64;
+        let mut ctr = 0u64;
+        while out.len() < t_cols {
+            let mut h = Sha512::new();
+            h.update(self.state);
+            h.update(b"COLS512|");
+            h.update(ctr.to_le_bytes());
+            ctr += 1;
+            let digest: [u8; 64] = h.finalize().into();
+            for &chunk in digest.as_chunks::<8>().0 {
+                if out.len() == t_cols {
+                    break;
+                }
+                let raw = u64::from_le_bytes(chunk);
+                if raw < limit {
+                    let idx = (raw % npts_u64) as usize;
+                    if seen.insert(idx, ()).is_none() {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        self.absorb_bytes(b"COLS512_DONE");
+        out
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Prover Commitment & Structured Batched Linear Evaluation Opening
 // ---------------------------------------------------------------------------------------
@@ -958,10 +1426,16 @@ impl CommittedMatrixPcs {
                 row_rng.fill_fp_row(&fp, r as u64, &mut row_dst[c..w]);
             });
 
-        // Fill 4 ZK data-blinding rows (`usable .. rd`) + 3 ZK proximity-mask rows (`rd .. r_total`):
-        for r in usable..r_total {
-            rng.fill_fp_row(&fp, (1u64 << 32) + r as u64, &mut ext[r * w..(r + 1) * w]);
-        }
+        // Fill 4 ZK data-blinding rows (`usable .. rd`) + 3 ZK proximity-mask rows (`rd .. r_total`) in parallel:
+        ext[usable * w..r_total * w]
+            .par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(idx, row_dst)| {
+                let r = usable + idx;
+                let mut row_rng = rng_snapshot.clone();
+                row_rng.fill_fp_row(&fp, (1u64 << 32) + r as u64, row_dst);
+            });
+        let _ = &mut rng;
 
         let salts: Vec<[u8; 32]> = (0..shape.npts)
             .into_par_iter()
@@ -1764,8 +2238,22 @@ impl<'a> ByteReader<'a> {
         Ok([self.read_fp(p)?, self.read_fp(p)?, self.read_fp(p)?])
     }
 
+    pub fn read_ext5(&mut self, p: u64) -> Result<Ext5, String> {
+        Ok([
+            self.read_fp(p)?,
+            self.read_fp(p)?,
+            self.read_fp(p)?,
+            self.read_fp(p)?,
+            self.read_fp(p)?,
+        ])
+    }
+
     pub fn read_hash(&mut self) -> Result<[u8; 32], String> {
         Ok(self.take(32)?.try_into().unwrap())
+    }
+
+    pub fn read_digest400(&mut self) -> Result<Digest400, String> {
+        Ok(self.take(DIGEST400_LEN)?.try_into().unwrap())
     }
 }
 
@@ -1773,6 +2261,46 @@ impl<'a> ByteReader<'a> {
 mod tests {
     use super::*;
     use crate::HoistedParams;
+
+    #[test]
+    fn ext5_irreducibility_frob_and_inverses_across_all_primes() {
+        let params8192 = HoistedParams::n8192();
+        let ef_p0 = Ext5Field::new(params8192.fp[0]);
+        // Verify qp[0] = 2^61 - 376,831 == 1 (mod 5) selects pure binomial X^5 - 3!
+        assert_eq!(ef_p0.c1, 0);
+        assert_eq!(ef_p0.c0, 3);
+
+        // Also test a 61-bit prime with `p != 1 (mod 5)` (exercises `X^5 - X - 5` / trinomial fallback!):
+        let p_non1 = params8192
+            .all_primes
+            .iter()
+            .copied()
+            .find(|&p| p % 5 != 1)
+            .expect("at least one RNS prime != 1 mod 5");
+        let fp_non1 = FastPrime61::new(p_non1);
+        let ef_non1 = Ext5Field::new(fp_non1);
+        assert!(ef_non1.c1 >= 1);
+        let a_m: Ext5 = [11, 22, 33, 44, 55];
+        assert_eq!(ef_non1.mul(a_m, ef_non1.inv(a_m)), ef_non1.one());
+        assert_eq!(ef_non1.frob(a_m), ef_non1.pow(a_m, fp_non1.p));
+
+        for &n in &[64usize, 128, 8192] {
+            let params = HoistedParams::for_ring(n);
+            for l in 0..8 {
+                let ef = Ext5Field::new(params.fp[l]);
+                let a: Ext5 = [1234567, 89101112, 13141516, 17181920, 21222324];
+                let b: Ext5 = [9999991, 7777773, 5555551, 3333337, 1111119];
+                let c: Ext5 = [42, 43, 44, 45, 46];
+                assert_eq!(ef.mul(a, ef.inv(a)), ef.one());
+                assert_eq!(ef.mul(a, ef.add(b, c)), ef.add(ef.mul(a, b), ef.mul(a, c)));
+                // Frobenius homomorphism: (a * b)^p == a^p * b^p:
+                assert_eq!(ef.frob(ef.mul(a, b)), ef.mul(ef.frob(a), ef.frob(b)));
+            }
+            let ef_t = Ext5Field::new(params.fp_t);
+            let x: Ext5 = [7, 11, 13, 17, 19];
+            assert_eq!(ef_t.mul(x, ef_t.inv(x)), ef_t.one());
+        }
+    }
 
     #[test]
     fn ext3_irreducibility_and_inverses_across_all_primes() {

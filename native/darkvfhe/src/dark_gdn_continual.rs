@@ -1,5 +1,5 @@
 #![deny(warnings)]
-//! Wave 11 Lane 5: Exact 3-Custodian `B61` vFHE/SPDZ × `Qwen3.5-0.8B` Gated-DeltaNet (`16 × 128 × 128`)
+//! Exact 3-Custodian `B61` vFHE/SPDZ × `Qwen3.5-0.8B` Gated-DeltaNet (`16 × 128 × 128`)
 //! Fast-Weight Dark Continual Memory & Exact `W0` Subspace Unlearning (`DarkB61GdnResident`).
 //!
 //! The provider keeps each 64 × 128 row slice in one negacyclic BFV ciphertext. The
@@ -20,24 +20,28 @@ use crate::dark_block::{
 use crate::dark_gdn::{PartyShare, SharedScalar, ThreeCustodianCluster, NUM_CUSTODIANS};
 use crate::digits::{DigitCols, ExactGarnerSpec, LiftMode};
 use crate::logup_gkr::{
-    count_multiplicities_parallel, prove_logup_gkr_with_mults, verify_logup_gkr, FractionTreeProof,
-    GkrLayerProof, LogUpConfig, LogUpGkrProof, TABLE_LOG2, TABLE_SIZE,
+    count_multiplicities_parallel, prove_logup_gkr_ext5_with_mults, verify_logup_gkr_ext5,
+    FractionTreeExt5Proof, GkrLayerExt5Proof, LogUpConfig, LogUpExt5Proof, TABLE_LOG2, TABLE_SIZE,
 };
 use crate::rns_hoist::{Ct3, HoistedEngine, PrecomputedCt, RelinearizationKey};
-use crate::succinct_pcs::{ByteReader, Ext3, Ext3Field, PcsRng, PcsTranscript, SlotLinearClaim};
+use crate::succinct_pcs::{
+    finalize_sha512_400, ByteReader, Digest400, Ext5, Ext5Field, PcsRng, PcsTranscript512,
+    SlotLinearClaim, DIGEST400_LEN,
+};
 use crate::threshold_custody::{
     EnrolledThresholdRoster, HybridPqCustodianIdentity, HybridPqSignature,
 };
 use crate::whir_pcs::{
-    pack_ext3_slice, pack_u64_bits_le, prove_hoisted_whir, unpack_ext3_slice, unpack_u64_bits_le,
-    verify_gmask61_rounds, verify_hoisted_whir_bytes, verify_whir_pcs61, GMask61, GMaskSpec61,
-    WhirCommittedPcs61, WhirOpeningBundle61, WhirShape61, WHIR_BLOWUP, WHIR_T_QUERIES_128,
+    pack_ext5_slice, pack_u64_bits_le, prove_hoisted_whir, unpack_ext5_slice, unpack_u64_bits_le,
+    verify_gmask61_ext5_rounds, verify_hoisted_whir_bytes, verify_whir_pcs61_ext5, GMask61Ext5,
+    GMaskSpec61, WhirCommittedPcs61Ext5, WhirOpeningBundle61Ext5, WhirShape61Ext5,
+    WHIR_EXT5_BLOWUP, WHIR_EXT5_T_QUERIES_266,
 };
 use crate::{process_memory_mib, FastPrime61, HoistedParams};
 use darkstep::arith::submod;
 use darkstep::bfv::Ct;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -51,7 +55,9 @@ pub const QWEN35_SLICES_PER_HEAD: usize = 2;
 pub const QWEN35_STATE_CTS: usize = 32;
 
 pub const CONTINUAL_WHIR_MAGIC: &[u8; 8] = b"DVFHEC61";
-pub const CONTINUAL_WHIR_VERSION: u32 = 2;
+pub const CONTINUAL_WHIR_VERSION: u32 = 3;
+pub const STATE_RQP_REPS: usize = 6;
+pub const PUBLIC_DIGIT_BIND_REPS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContinualGdnError {
@@ -676,12 +682,13 @@ impl ContinualCustodyQuorum {
 }
 
 // ================================================================================================
-// §4. Unified `WhirPcs61 + GMask61` (`TVD = 0`, `>= 122`-bit Soundness) State & Rescale Proof
+// §4. Unified Quintic `WhirPcs61Ext5 + GMask61Ext5 + LogUpExt5` (`TVD == 0`, `>= 266`-Bit RBR / `>= 128`-Bit QROM)
 // ================================================================================================
 
-/// Self-contained serialized `WhirPcs61 + GMask61 + D1b LogUp-GKR` (`DVFHEC61`) proof bundle
+/// Self-contained serialized `WhirPcs61Ext5 + GMask61Ext5 + LogUpExt5` (`DVFHEC61` v3) proof bundle
 /// certifying `Exact-Garner-15` canonical `[0, Q - 1]` digit lifts across all `32` `N = 8192` `B61`
-/// fast-weight ciphertexts (`64` ring polynomials) + `GMask61`-blinded HVZK sumcheck weld (`TVD == 0`)!
+/// fast-weight ciphertexts (`64` ring polynomials) + `GMask61Ext5`-blinded HVZK sumcheck weld (`TVD == 0`),
+/// clearing `>= 266`-bit RBR and `>= 128`-bit `[CDHZ25]` QROM across every soundness term!
 #[derive(Clone, Debug)]
 pub struct ContinualWhirStateBundle {
     pub num_cts: usize,
@@ -691,20 +698,20 @@ pub struct ContinualWhirStateBundle {
     pub t_queries: u16,
     pub blow: u8,
     pub state_commitment: [u8; 32],
-    pub pcs_root: [u8; 32],
-    /// Public evaluations at the three ciphertext primes, using 21-bit subsums for p1 and p2.
+    pub state_commitment_400: Digest400,
+    pub pcs_root: Digest400,
+    /// Public evaluations across `STATE_RQP_REPS = 6` points per ciphertext prime (`288`-bit RBR!).
     pub p0_poly_evals: Vec<u64>,
     pub p12_poly_subsums: Vec<[u64; 3]>,
-    /// `GMask61` HVZK (`TVD == 0`) masked sumcheck transcript over `slot 0` (`<1, d_{0,0}>` blinded!):
+    /// `GMask61Ext5` HVZK (`TVD == 0`) masked sumcheck transcript over `slot 0` (`<1, d_{0,0}>` blinded!):
     pub unmasked_slot0_sum: u64,
-    pub gmask_sum: Ext3,
-    pub gmask_rounds: Vec<Vec<Ext3>>,
-    pub gmask_terminal_masked: Ext3,
-    /// D1b LogUp-GKR proof with four global challenges over the state lookup multiset,
-    /// proving zero-slack `Exact-Garner-15` `[0, Q - 1]` canonicality across all `32` ciphertexts!
-    pub logup_proof: LogUpGkrProof,
-    /// `WhirPcs61` (`130.08b` `[BCIKS20]` UD / `185.32b` `[DKT26]` MCA) + internal `GMask61` opening!
-    pub whir_opening: WhirOpeningBundle61,
+    pub gmask_sum: Ext5,
+    pub gmask_rounds: Vec<Vec<Ext5>>,
+    pub gmask_terminal_masked: Ext5,
+    /// Quintic `Ext5` + `Digest400` `D1b` LogUp-GKR proof (`> 281`-bit RBR / `> 140`-bit QROM)!
+    pub logup_proof: LogUpExt5Proof,
+    /// Quintic `WhirPcs61Ext5` (`>= 266`-bit RBR / `>= 133`-bit `[CDHZ25]` QROM) + internal `GMask61Ext5` opening!
+    pub whir_opening: WhirOpeningBundle61Ext5,
 }
 
 #[inline]
@@ -721,20 +728,6 @@ fn combine_21b_mod_local(fp: &FastPrime61, s: &[u64; 3]) -> u64 {
         s[0] % fp.p,
         fp.add(fp.mul(s[1] % fp.p, t21), fp.mul(s[2] % fp.p, t42)),
     )
-}
-
-fn build_eq_le_local(fp: &FastPrime61, z: &[u64]) -> Vec<u64> {
-    let mut v = vec![1u64];
-    for &zk in z.iter().rev() {
-        let om = fp.sub(1, zk);
-        let mut next = Vec::with_capacity(v.len() * 2);
-        for &val in &v {
-            next.push(fp.mul(val, om));
-            next.push(fp.mul(val, zk));
-        }
-        v = next;
-    }
-    v
 }
 
 #[derive(Clone, Debug)]
@@ -754,7 +747,6 @@ fn build_garner15_lookup_descs(
     for idx in 0..3 {
         let b = base_slot + 5 * idx;
         let delta = gspec.deltas[idx] % p;
-        // d0, d1, d1 + 2^19, d2, d2 + 3*2^18, d3, d3 + (2^20 - 16), v0, T_i:
         out.push(GarnerLookupColDesc {
             terms: vec![(b, 1)],
             const_offset: 0,
@@ -787,7 +779,6 @@ fn build_garner15_lookup_descs(
             terms: vec![(b + 4, 1)],
             const_offset: 0,
         });
-        // ci = (d0 + delta - v0) * inv2_20; T_i = pos_sum - d1 - d2 - d3 - ci
         let pos_sum = (((1u64 << 19) - 1) + ((1u64 << 18) - 1) + 15) % p;
         let const_ti = fp0.sub(pos_sum, fp0.mul(delta, inv2_20));
         out.push(GarnerLookupColDesc {
@@ -803,190 +794,117 @@ fn build_garner15_lookup_descs(
     }
 }
 
-fn replay_logup_terminal_points_local(
-    fp: &FastPrime61,
-    proof: &LogUpGkrProof,
-    ctx: &[u8; 32],
-) -> std::result::Result<(Vec<Vec<u64>>, Vec<u64>), String> {
-    let c = proof.config.num_challenges();
-    let mut st: [u8; 32] = {
-        let mut h = Sha256::new();
-        h.update(b"DARKVFHE_D1B_GKR|LOGUP_RANGE20");
-        h.update(fp.p.to_le_bytes());
-        h.update(ctx);
-        h.finalize().into()
-    };
-    let absorb_u64s = |s: &mut [u8; 32], vals: &[u64]| {
-        let mut h = Sha256::new();
-        h.update(*s);
-        for &v in vals {
-            h.update(v.to_le_bytes());
-        }
-        *s = h.finalize().into();
-    };
-    let squeeze = |s: &mut [u8; 32], tag: u64| -> u64 {
-        let mut h = Sha256::new();
-        h.update(*s);
-        h.update(b"CHAL");
-        h.update(tag.to_le_bytes());
-        let out: [u8; 32] = h.finalize().into();
-        *s = out;
-        fp.red128(u128::from_le_bytes(out[0..16].try_into().unwrap()))
-    };
-    let fork_sub = |s: &[u8; 32], label: &str, idx: u64| -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(s);
-        h.update(b"SUB|");
-        h.update(label.as_bytes());
-        h.update(idx.to_le_bytes());
-        h.finalize().into()
-    };
-
-    absorb_u64s(&mut st, &[proof.total_lookups as u64, c as u64]);
-    {
-        let mut h = Sha256::new();
-        h.update(st);
-        h.update(proof.mult_commitment);
-        st = h.finalize().into();
-    }
-    for ell in 0..c {
-        let _ = squeeze(&mut st, ell as u64);
-    }
-
-    let replay_one = |mut s: [u8; 32], tp: &FractionTreeProof| -> Vec<u64> {
-        for r in &tp.roots {
-            absorb_u64s(&mut s, r);
-        }
-        if tp.depth == 0 {
-            return Vec::new();
-        }
-        for v in &tp.layer1_vals {
-            absorb_u64s(&mut s, v);
-        }
-        let mut z_pt = vec![squeeze(&mut s, 1)];
-        for (idx, layer) in tp.layers.iter().enumerate() {
-            let k = idx + 1;
-            for ell in 0..c {
-                let _ = squeeze(&mut s, 100 + ell as u64);
-            }
-            for ell in 0..c {
-                let _ = squeeze(&mut s, 200 + ell as u64);
-            }
-            let mut r_vars = Vec::with_capacity(k);
-            for (round, poly) in layer.sumcheck_rounds.iter().enumerate() {
-                absorb_u64s(&mut s, poly);
-                r_vars.push(squeeze(&mut s, 1000 + round as u64));
-            }
-            for ce in &layer.child_evals {
-                absorb_u64s(&mut s, ce);
-            }
-            let r_child = squeeze(&mut s, 2000 + k as u64);
-            let mut zn = vec![r_child];
-            zn.extend_from_slice(&r_vars);
-            z_pt = zn;
-        }
-        absorb_u64s(&mut s, &[tp.leaf_payload_eval]);
-        z_pt
-    };
-
-    let wit_zs: Vec<Vec<u64>> = proof
-        .witness_trees
-        .iter()
+fn compute_state_commitment_400(state_handles: &[[u8; 32]], state_cts: &[Ct]) -> Digest400 {
+    let ct_digests: Vec<Digest400> = state_cts
+        .par_iter()
+        .zip(state_handles.par_iter())
         .enumerate()
-        .map(|(i, w)| replay_one(fork_sub(&st, "WIT_TREE", i as u64), w))
+        .map(|(idx, (ct, hd))| {
+            let mut h = Sha512::new();
+            h.update(b"DARKVFHE_B61_STATE_CT400_V3|");
+            h.update((idx as u32).to_le_bytes());
+            h.update(hd);
+            for &v in &ct.c0 {
+                h.update(v.to_le_bytes());
+            }
+            for &v in &ct.c1 {
+                h.update(v.to_le_bytes());
+            }
+            finalize_sha512_400(h)
+        })
         .collect();
-    let z_tab = replay_one(fork_sub(&st, "TAB_TREE", 0), &proof.table_tree);
-    Ok((wit_zs, z_tab))
+
+    let mut root = Sha512::new();
+    root.update(b"DARKVFHE_B61_STATE_CHAIN400_V3|");
+    root.update((ct_digests.len() as u32).to_le_bytes());
+    for cd in &ct_digests {
+        root.update(cd);
+    }
+    finalize_sha512_400(root)
 }
 
-fn write_fraction_tree_c61(t: &FractionTreeProof, out: &mut Vec<u8>) {
+fn write_fraction_tree_ext5(t: &FractionTreeExt5Proof, p0: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(&(t.depth as u32).to_le_bytes());
     out.extend_from_slice(&(t.active_len as u64).to_le_bytes());
-    out.push(t.roots.len() as u8);
-    out.push(t.layer1_vals.len() as u8);
     out.push(t.layers.len() as u8);
-    let mut flat = Vec::new();
-    for r in &t.roots {
-        flat.push(r[0]);
-        flat.push(r[1]);
-    }
-    for v in &t.layer1_vals {
-        flat.extend_from_slice(v);
-    }
+    let mut ext_list = Vec::new();
+    ext_list.push(t.root[0]);
+    ext_list.push(t.root[1]);
+    ext_list.extend_from_slice(&t.layer1_vals);
     for l in &t.layers {
         out.push(l.sumcheck_rounds.len() as u8);
-        out.push(l.child_evals.len() as u8);
         for poly in &l.sumcheck_rounds {
-            flat.extend_from_slice(poly);
+            ext_list.extend_from_slice(poly);
         }
-        for ce in &l.child_evals {
-            flat.extend_from_slice(ce);
-        }
+        ext_list.extend_from_slice(&l.child_evals);
     }
-    flat.push(t.leaf_payload_eval);
-    pack_u64_bits_le(&flat, 61, out);
+    ext_list.push(t.leaf_payload_eval);
+    pack_ext5_slice(p0, &ext_list, out);
 }
 
-fn read_fraction_tree_c61(
+fn read_fraction_tree_ext5(
     cur: &mut ByteReader<'_>,
     p0: u64,
-) -> std::result::Result<FractionTreeProof, String> {
+) -> std::result::Result<FractionTreeExt5Proof, String> {
     let depth = cur.read_u32()? as usize;
     let active_len = cur.read_u64()? as usize;
-    let n_roots = cur.read_u8()? as usize;
-    let n_l1 = cur.read_u8()? as usize;
     let n_layers = cur.read_u8()? as usize;
-    if depth > 32 || n_roots > 8 || n_l1 > 8 || n_layers > 32 {
-        return Err("FractionTreeProof header out of bounds".into());
+    if depth == 0 || depth > 32 || n_layers + 1 != depth {
+        return Err("FractionTreeExt5Proof header out of bounds".into());
     }
-    let mut layer_dims = Vec::with_capacity(n_layers);
-    let mut tot_u64 = n_roots * 2 + n_l1 * 4 + 1;
+    let mut layer_sc_lens = Vec::with_capacity(n_layers);
+    let mut tot_ext5 = 2 + 4 + 1;
     for _ in 0..n_layers {
         let n_sc = cur.read_u8()? as usize;
-        let n_ce = cur.read_u8()? as usize;
-        if n_sc > 32 || n_ce > 8 {
-            return Err("FractionTreeProof layer dims out of bounds".into());
+        if n_sc == 0 || n_sc > 32 {
+            return Err("FractionTreeExt5Proof layer round count out of bounds".into());
         }
-        layer_dims.push((n_sc, n_ce));
-        tot_u64 += n_sc * 4 + n_ce * 4;
+        layer_sc_lens.push(n_sc);
+        tot_ext5 += n_sc * 4 + 4;
     }
-    let flat = unpack_u64_bits_le(cur, 61, tot_u64, p0)?;
-    if flat.len() != tot_u64 {
-        return Err("FractionTreeProof length mismatch".into());
+    let ext_vec = unpack_ext5_slice(cur, tot_ext5, p0)?;
+    if ext_vec.len() != tot_ext5 {
+        return Err("FractionTreeExt5Proof unpacked Ext5 length mismatch".into());
     }
-    let mut i = 0usize;
-    let mut roots = Vec::with_capacity(n_roots);
-    for _ in 0..n_roots {
-        roots.push([flat[i], flat[i + 1]]);
-        i += 2;
-    }
-    let mut layer1_vals = Vec::with_capacity(n_l1);
-    for _ in 0..n_l1 {
-        layer1_vals.push([flat[i], flat[i + 1], flat[i + 2], flat[i + 3]]);
-        i += 4;
-    }
+    let mut idx = 0usize;
+    let root = [ext_vec[idx], ext_vec[idx + 1]];
+    idx += 2;
+    let layer1_vals = [
+        ext_vec[idx],
+        ext_vec[idx + 1],
+        ext_vec[idx + 2],
+        ext_vec[idx + 3],
+    ];
+    idx += 4;
     let mut layers = Vec::with_capacity(n_layers);
-    for (n_sc, n_ce) in layer_dims {
+    for n_sc in layer_sc_lens {
         let mut sumcheck_rounds = Vec::with_capacity(n_sc);
         for _ in 0..n_sc {
-            sumcheck_rounds.push([flat[i], flat[i + 1], flat[i + 2], flat[i + 3]]);
-            i += 4;
+            sumcheck_rounds.push([
+                ext_vec[idx],
+                ext_vec[idx + 1],
+                ext_vec[idx + 2],
+                ext_vec[idx + 3],
+            ]);
+            idx += 4;
         }
-        let mut child_evals = Vec::with_capacity(n_ce);
-        for _ in 0..n_ce {
-            child_evals.push([flat[i], flat[i + 1], flat[i + 2], flat[i + 3]]);
-            i += 4;
-        }
-        layers.push(GkrLayerProof {
+        let child_evals = [
+            ext_vec[idx],
+            ext_vec[idx + 1],
+            ext_vec[idx + 2],
+            ext_vec[idx + 3],
+        ];
+        idx += 4;
+        layers.push(GkrLayerExt5Proof {
             sumcheck_rounds,
             child_evals,
         });
     }
-    let leaf_payload_eval = flat[i];
-    Ok(FractionTreeProof {
+    let leaf_payload_eval = ext_vec[idx];
+    Ok(FractionTreeExt5Proof {
         depth,
         active_len,
-        roots,
+        root,
         layer1_vals,
         layers,
         leaf_payload_eval,
@@ -1005,6 +923,7 @@ impl ContinualWhirStateBundle {
         out.extend_from_slice(&self.t_queries.to_le_bytes());
         out.push(self.blow);
         out.extend_from_slice(&self.state_commitment);
+        out.extend_from_slice(&self.state_commitment_400);
         out.extend_from_slice(&self.pcs_root);
         pack_u64_bits_le(&self.p0_poly_evals, 61, &mut out);
         let mut flat_sub = Vec::with_capacity(self.p12_poly_subsums.len() * 3);
@@ -1014,31 +933,21 @@ impl ContinualWhirStateBundle {
         pack_u64_bits_le(&flat_sub, 58, &mut out);
 
         out.extend_from_slice(&self.unmasked_slot0_sum.to_le_bytes());
-        pack_ext3_slice(p0, &[self.gmask_sum, self.gmask_terminal_masked], &mut out);
+        pack_ext5_slice(p0, &[self.gmask_sum, self.gmask_terminal_masked], &mut out);
         out.push(self.gmask_rounds.len() as u8);
         let mut flat_gm = Vec::new();
         for rd in &self.gmask_rounds {
             flat_gm.extend_from_slice(rd);
         }
-        pack_ext3_slice(p0, &flat_gm, &mut out);
+        pack_ext5_slice(p0, &flat_gm, &mut out);
 
-        match self.logup_proof.config {
-            LogUpConfig::BatchedC3 { chunk_log2 } => {
-                out.push(0);
-                out.push(chunk_log2 as u8);
-            }
-            LogUpConfig::MonolithicC4 => {
-                out.push(1);
-                out.push(0);
-            }
-        }
         out.extend_from_slice(&(self.logup_proof.total_lookups as u64).to_le_bytes());
         out.extend_from_slice(&self.logup_proof.mult_commitment);
         out.extend_from_slice(&(self.logup_proof.witness_trees.len() as u32).to_le_bytes());
         for wt in &self.logup_proof.witness_trees {
-            write_fraction_tree_c61(wt, &mut out);
+            write_fraction_tree_ext5(wt, p0, &mut out);
         }
-        write_fraction_tree_c61(&self.logup_proof.table_tree, &mut out);
+        write_fraction_tree_ext5(&self.logup_proof.table_tree, p0, &mut out);
 
         self.whir_opening.to_bytes(p0, &mut out);
         out
@@ -1048,7 +957,7 @@ impl ContinualWhirStateBundle {
         let p0 = params.fp[0].p;
         let max_subsum = 15u64 * (params.n as u64) * (1u64 << 41) + 1;
         let mut cur = ByteReader::new(bytes);
-        let err = |s: String| ContinualGdnError::InvalidWhirProof(s);
+        let err = ContinualGdnError::InvalidWhirProof;
         if cur.take(8).map_err(err)? != CONTINUAL_WHIR_MAGIC {
             return Err(err("bad ContinualWhirStateBundle magic".into()));
         }
@@ -1062,61 +971,55 @@ impl ContinualWhirStateBundle {
         let t_queries = cur.read_u16().map_err(err)?;
         let blow = cur.read_u8().map_err(err)?;
         let state_commitment = cur.read_hash().map_err(err)?;
-        let pcs_root = cur.read_hash().map_err(err)?;
+        let state_commitment_400 = cur.read_digest400().map_err(err)?;
+        let pcs_root = cur.read_digest400().map_err(err)?;
         if num_cts == 0 || num_cts > 256 || n != params.n {
             return Err(err("num_cts or ring N mismatch".into()));
         }
 
-        let p0_poly_evals = unpack_u64_bits_le(&mut cur, 61, 512, p0).map_err(err)?;
-        let flat_sub = unpack_u64_bits_le(&mut cur, 58, 4096, max_subsum).map_err(err)?;
-        if flat_sub.len() % 3 != 0 {
+        let p0_poly_evals = unpack_u64_bits_le(&mut cur, 61, 4096, p0).map_err(err)?;
+        let flat_sub = unpack_u64_bits_le(&mut cur, 58, 32768, max_subsum).map_err(err)?;
+        if !flat_sub.len().is_multiple_of(3) {
             return Err(err("subsum length not divisible by 3".into()));
         }
-        let p12_poly_subsums: Vec<[u64; 3]> = flat_sub
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect();
+        let p12_poly_subsums: Vec<[u64; 3]> = flat_sub.as_chunks::<3>().0.to_vec();
 
         let unmasked_slot0_sum = cur.read_u64().map_err(err)?;
         if unmasked_slot0_sum >= p0 {
             return Err(err("non-canonical unmasked_slot0_sum".into()));
         }
-        let hdr_ext = unpack_ext3_slice(&mut cur, 2, p0).map_err(err)?;
+        let hdr_ext = unpack_ext5_slice(&mut cur, 2, p0).map_err(err)?;
         if hdr_ext.len() != 2 {
-            return Err(err("header Ext3 pair mismatch".into()));
+            return Err(err("header Ext5 pair mismatch".into()));
         }
         let n_gm_rds = cur.read_u8().map_err(err)? as usize;
         let log_n = n.trailing_zeros() as usize;
         if n_gm_rds != log_n {
             return Err(err("gmask_rounds count != log2(N)".into()));
         }
-        let gm_flat = unpack_ext3_slice(&mut cur, n_gm_rds * 3, p0).map_err(err)?;
+        let gm_flat = unpack_ext5_slice(&mut cur, n_gm_rds * 3, p0).map_err(err)?;
         if gm_flat.len() != n_gm_rds * 3 {
-            return Err(err("gmask_rounds Ext3 count mismatch".into()));
+            return Err(err("gmask_rounds Ext5 count mismatch".into()));
         }
-        let gmask_rounds: Vec<Vec<Ext3>> = gm_flat.chunks_exact(3).map(|c| c.to_vec()).collect();
+        let gmask_rounds: Vec<Vec<Ext5>> = gm_flat
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| c.to_vec())
+            .collect();
 
-        let cfg_tag = cur.read_u8().map_err(err)?;
-        let cfg_arg = cur.read_u8().map_err(err)?;
-        let lu_cfg = match cfg_tag {
-            0 => LogUpConfig::BatchedC3 {
-                chunk_log2: cfg_arg as usize,
-            },
-            1 if cfg_arg == 0 => LogUpConfig::MonolithicC4,
-            _ => return Err(err("unknown LogUpConfig tag".into())),
-        };
         let total_lookups = cur.read_u64().map_err(err)? as usize;
-        let mult_commitment = cur.read_hash().map_err(err)?;
+        let mult_commitment = cur.read_digest400().map_err(err)?;
         let n_wt = cur.read_u32().map_err(err)? as usize;
-        if n_wt == 0 || n_wt > 1024 {
-            return Err(err("witness_trees count out of bounds".into()));
+        if n_wt != 1 {
+            return Err(err("witness_trees count != 1".into()));
         }
         let mut witness_trees = Vec::with_capacity(n_wt);
         for _ in 0..n_wt {
-            witness_trees.push(read_fraction_tree_c61(&mut cur, p0).map_err(err)?);
+            witness_trees.push(read_fraction_tree_ext5(&mut cur, p0).map_err(err)?);
         }
-        let table_tree = read_fraction_tree_c61(&mut cur, p0).map_err(err)?;
-        let whir_opening = WhirOpeningBundle61::from_bytes(&mut cur, p0).map_err(err)?;
+        let table_tree = read_fraction_tree_ext5(&mut cur, p0).map_err(err)?;
+        let whir_opening = WhirOpeningBundle61Ext5::from_bytes(&mut cur, p0).map_err(err)?;
         if !cur.is_eof() {
             return Err(err("trailing bytes after ContinualWhirStateBundle".into()));
         }
@@ -1129,6 +1032,7 @@ impl ContinualWhirStateBundle {
             t_queries,
             blow,
             state_commitment,
+            state_commitment_400,
             pcs_root,
             p0_poly_evals,
             p12_poly_subsums,
@@ -1136,8 +1040,7 @@ impl ContinualWhirStateBundle {
             gmask_sum: hdr_ext[0],
             gmask_rounds,
             gmask_terminal_masked: hdr_ext[1],
-            logup_proof: LogUpGkrProof {
-                config: lu_cfg,
+            logup_proof: LogUpExt5Proof {
                 total_lookups,
                 mult_commitment,
                 witness_trees,
@@ -1148,30 +1051,45 @@ impl ContinualWhirStateBundle {
     }
 }
 
-fn derive_state_whir_fs_points(
+fn derive_state_whir_fs_points_v3(
     params: &HoistedParams,
-    state_com: &[u8; 32],
-    pcs_root: &[u8; 32],
-) -> ([u8; 32], [u64; 3]) {
-    let mut hc = Sha256::new();
-    hc.update(b"DARKVFHE_B61_STATE_WHIR_CTX_V1|");
-    hc.update(state_com);
+    state_com32: &[u8; 32],
+    state_com400: &Digest400,
+    pcs_root: &Digest400,
+) -> (Digest400, [[u64; 3]; STATE_RQP_REPS]) {
+    let mut hc = Sha512::new();
+    hc.update(b"DARKVFHE_B61_STATE_WHIR_CTX_V3|");
+    hc.update(state_com32);
+    hc.update(state_com400);
     hc.update(pcs_root);
-    let ctx: [u8; 32] = hc.finalize().into();
+    let ctx = finalize_sha512_400(hc);
 
-    let pts = std::array::from_fn(|k| {
-        let qk = params.qp[k];
-        let mut h = Sha256::new();
-        h.update(b"STATE_WHIR_PT|");
-        h.update(ctx);
-        h.update(qk.to_le_bytes());
-        let d: [u8; 32] = h.finalize().into();
-        (u128::from_le_bytes(d[0..16].try_into().unwrap()) % (qk as u128)) as u64
+    let pts = std::array::from_fn(|rep| {
+        std::array::from_fn(|k| {
+            let qk = params.qp[k];
+            let mut sub = 0u64;
+            loop {
+                let mut h = Sha512::new();
+                h.update(b"STATE_WHIR_PT_V3|");
+                h.update(ctx);
+                h.update((rep as u32).to_le_bytes());
+                h.update(qk.to_le_bytes());
+                h.update(sub.to_le_bytes());
+                let d: [u8; 64] = h.finalize().into();
+                for &ch in d.as_chunks::<8>().0 {
+                    let cand = u64::from_le_bytes(ch) & ((1u64 << 61) - 1);
+                    if cand < qk {
+                        return cand;
+                    }
+                }
+                sub += 1;
+            }
+        })
     });
     (ctx, pts)
 }
 
-type StateGarnerVFamilies = (Vec<Vec<u64>>, [usize; 15], [[[usize; 3]; 15]; 2]);
+type StateGarnerRepMeta = ([usize; 4], [[[usize; 3]; 15]; 2]);
 type SpdzWyChunkSolveResult = (
     Vec<Vec<Vec<SharedScalar>>>,
     Vec<Vec<Vec<SharedScalar>>>,
@@ -1179,85 +1097,72 @@ type SpdzWyChunkSolveResult = (
     Vec<Vec<Vec<SharedScalar>>>,
 );
 
-fn build_state_garner_v_families(params: &HoistedParams, r_qp: &[u64; 3]) -> StateGarnerVFamilies {
+fn build_state_garner_v_families_multi(
+    params: &HoistedParams,
+    r_qp_reps: &[[u64; 3]; STATE_RQP_REPS],
+) -> (Vec<Vec<u64>>, [StateGarnerRepMeta; STATE_RQP_REPS]) {
     let n = params.n;
     let fp0 = &params.fp[0];
     let gspec = ExactGarnerSpec::new(params);
-    let mut v_fams = Vec::new();
-
-    // Garner weights for u = r0 + q0 * r1 + (q0 * q1) * r2:
-    // cols 0..4 -> r0 (1, 2^20, 2^39, 2^57, 0); cols 5..9 -> q0 * r1; cols 10..14 -> q0*q1 * r2!
     let limb_shifts: [u32; 5] = [0, 20, 39, 57, 0];
     let limb_active: [bool; 5] = [true, true, true, true, false];
 
-    let mut p0_vf = [0usize; 15];
-    let mut r0_pows = Vec::with_capacity(n);
-    let mut cur0 = 1u64;
-    for _ in 0..n {
-        r0_pows.push(cur0);
-        cur0 = fp0.mul(cur0, r_qp[0]);
-    }
-    // Note: mod q0, q0 == 0 and q0*q1 == 0! Still register v_fams cleanly for all 15 cols mod q_l:
-    for (m, p0_slot) in p0_vf.iter_mut().enumerate() {
-        let grp = m / 5;
-        let sub = m % 5;
-        let base_factor = if !limb_active[sub] {
-            0u64
-        } else if grp == 0 {
-            fp0.pow(2, limb_shifts[sub] as u64)
-        } else {
-            0u64 // q0 mod q0 == 0!
-        };
-        let mut vec_m = vec![0u64; n];
-        if base_factor != 0 {
-            for j in 0..n {
-                vec_m[j] = fp0.mul(base_factor, r0_pows[j]);
-            }
-        }
-        *p0_slot = v_fams.len();
-        v_fams.push(vec_m);
-    }
-
-    let mut p12_map = [[[0usize; 3]; 15]; 2];
-    for li in 0..2 {
-        let fpl = &params.fp[li + 1];
-        let q0_m = gspec.qp[0] % fpl.p;
-        let q01_m = fpl.mul(q0_m, gspec.qp[1] % fpl.p);
-        let grp_mul = [1u64, q0_m, q01_m];
-
-        let mut rl_pows = Vec::with_capacity(n);
-        let mut c = 1u64;
+    let mut v_fams = Vec::with_capacity(STATE_RQP_REPS * 76);
+    let meta: [StateGarnerRepMeta; STATE_RQP_REPS] = std::array::from_fn(|rep| {
+        let r_qp = &r_qp_reps[rep];
+        let mut r0_pows = Vec::with_capacity(n);
+        let mut cur0 = 1u64;
         for _ in 0..n {
-            rl_pows.push(c);
-            c = fpl.mul(c, r_qp[li + 1]);
+            r0_pows.push(cur0);
+            cur0 = fp0.mul(cur0, r_qp[0]);
         }
-        for (m, p12_slot) in p12_map[li].iter_mut().enumerate() {
-            let grp = m / 5;
-            let sub = m % 5;
-            let w_m = if !limb_active[sub] {
-                0u64
-            } else {
-                fpl.mul(grp_mul[grp], fpl.pow(2, limb_shifts[sub] as u64))
-            };
-            let mut b0 = vec![0u64; n];
-            let mut b1 = vec![0u64; n];
-            let mut b2 = vec![0u64; n];
-            if w_m != 0 {
+        let p0_vf: [usize; 4] = std::array::from_fn(|m| {
+            let base_factor = fp0.pow(2, limb_shifts[m] as u64);
+            let vec_m: Vec<u64> = r0_pows.iter().map(|&rj| fp0.mul(base_factor, rj)).collect();
+            let idx = v_fams.len();
+            v_fams.push(vec_m);
+            idx
+        });
+
+        let mut p12_map = [[[0usize; 3]; 15]; 2];
+        for li in 0..2 {
+            let fpl = &params.fp[li + 1];
+            let q0_m = gspec.qp[0] % fpl.p;
+            let q01_m = fpl.mul(q0_m, gspec.qp[1] % fpl.p);
+            let grp_mul = [1u64, q0_m, q01_m];
+
+            let mut rl_pows = Vec::with_capacity(n);
+            let mut c = 1u64;
+            for _ in 0..n {
+                rl_pows.push(c);
+                c = fpl.mul(c, r_qp[li + 1]);
+            }
+            for (m, p12_slot) in p12_map[li].iter_mut().enumerate() {
+                let grp = m / 5;
+                let sub = m % 5;
+                if !limb_active[sub] {
+                    continue;
+                }
+                let w_m = fpl.mul(grp_mul[grp], fpl.pow(2, limb_shifts[sub] as u64));
+                let mut b0 = vec![0u64; n];
+                let mut b1 = vec![0u64; n];
+                let mut b2 = vec![0u64; n];
                 for j in 0..n {
                     let ch = split_21b_local(fpl.mul(w_m, rl_pows[j]));
                     b0[j] = ch[0];
                     b1[j] = ch[1];
                     b2[j] = ch[2];
                 }
+                let base = v_fams.len();
+                v_fams.push(b0);
+                v_fams.push(b1);
+                v_fams.push(b2);
+                *p12_slot = [base, base + 1, base + 2];
             }
-            let base = v_fams.len();
-            v_fams.push(b0);
-            v_fams.push(b1);
-            v_fams.push(b2);
-            *p12_slot = [base, base + 1, base + 2];
         }
-    }
-    (v_fams, p0_vf, p12_map)
+        (p0_vf, p12_map)
+    });
+    (v_fams, meta)
 }
 
 fn public_garner_digits(params: &HoistedParams, state_cts: &[Ct]) -> Vec<DigitCols> {
@@ -1281,22 +1186,24 @@ fn public_garner_digits(params: &HoistedParams, state_cts: &[Ct]) -> Vec<DigitCo
         .collect()
 }
 
-// Each independent bilinear fingerprint ties all 15 committed digits of every polynomial to
-// the public ciphertext. A nonzero difference matrix passes one uniform test with probability
-// at most 2/p. The three tests use disjoint transcript labels after the commitment.
-fn bind_public_digits(
+/// 5 independent bilinear fingerprints (`(2 / p_0)^5 < 2^{-300.0}` -> `300.0`-bit RBR / `150.0`-bit QROM!)
+/// binding all 15 committed `Exact-Garner-15` digit columns of every polynomial directly to `state_cts`.
+fn bind_public_digits_v3(
     params: &HoistedParams,
-    ctx: &[u8; 32],
+    ctx: &Digest400,
     digits: &[DigitCols],
     families: &mut Vec<Vec<u64>>,
     claims: &mut Vec<SlotLinearClaim>,
 ) {
     let fp = params.fp[0];
-    let mut domain = Sha256::new();
-    domain.update(b"CONTINUAL_PUBLIC_DIGITS_V2");
+    let mut domain = Sha512::new();
+    domain.update(b"CONTINUAL_PUBLIC_DIGITS_V3|");
     domain.update(ctx);
-    let mut challenges = PcsRng::from_seed(domain.finalize().into());
-    for rep in 0..3 {
+    let d512: [u8; 64] = domain.finalize().into();
+    let mut seed32 = [0u8; 32];
+    seed32.copy_from_slice(&d512[..32]);
+    let mut challenges = PcsRng::from_seed(seed32);
+    for rep in 0..(PUBLIC_DIGIT_BIND_REPS as u64) {
         let mut row = vec![0; params.n];
         let mut weights = vec![0; digits.len() * 15];
         challenges.fill_fp_row(&fp, 2 * rep, &mut row);
@@ -1322,8 +1229,53 @@ fn bind_public_digits(
     }
 }
 
-/// Prove a unified `WhirPcs61 + GMask61 + D1b LogUp-GKR` (`TVD == 0`, `>= 122.0`-bit soundness)
-/// commitment & opening over all `state_cts` (`32` `N = 8192` `B61` ciphertexts)!
+/// Exact `Ext5`-bilinear decomposition of an `Ext5`-point multilinear opening `sum_{slot} A_slot * <M_slot, eq_lo>`
+/// into 5 basefield `v_families` (`eq_lo` limbs) and 5 basefield `SlotLinearClaim`s!
+fn append_ext5_slot_mle_claims(
+    ef: &Ext5Field,
+    n: usize,
+    z_lo: &[Ext5],
+    slot_ext_weights: &BTreeMap<usize, Ext5>,
+    rhs_ext: Ext5,
+    v_fams: &mut Vec<Vec<u64>>,
+    claims: &mut Vec<SlotLinearClaim>,
+) {
+    let eq_lo = ef.build_eq_le(z_lo);
+    assert_eq!(eq_lo.len(), n);
+    let vf_base = v_fams.len();
+    for limb in 0..5 {
+        v_fams.push(eq_lo.iter().map(|e| e[limb]).collect());
+    }
+    let u_basis: [Ext5; 5] = [
+        [1, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0],
+        [0, 0, 1, 0, 0],
+        [0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 1],
+    ];
+    for (out_coord, &rhs_coord) in rhs_ext.iter().enumerate() {
+        let mut terms = Vec::with_capacity(5);
+        for (limb, ub) in u_basis.iter().enumerate() {
+            let mut slot_terms = Vec::new();
+            for (&slot, &a_ext) in slot_ext_weights {
+                let c = ef.mul(a_ext, *ub)[out_coord];
+                if c != 0 {
+                    slot_terms.push((slot, c));
+                }
+            }
+            if !slot_terms.is_empty() {
+                terms.push((vf_base + limb, slot_terms));
+            }
+        }
+        claims.push(SlotLinearClaim {
+            terms,
+            rhs: rhs_coord,
+        });
+    }
+}
+
+/// Prove a unified Quintic `WhirPcs61Ext5 + GMask61Ext5 + LogUpExt5` (`TVD == 0`, `>= 266`-bit RBR,
+/// `>= 128`-bit `[CDHZ25]` QROM) commitment & opening over all `state_cts` (`32` `N = 8192` `B61` `Ct`s)!
 pub fn prove_continual_whir_state_bundle(
     params: &HoistedParams,
     state_cts: &[Ct],
@@ -1345,18 +1297,18 @@ pub fn prove_continual_whir_state_bundle(
     }
     let log_n = n.trailing_zeros() as usize;
     let fp0 = params.fp[0];
-    let ef = Ext3Field::new(fp0);
+    let ef = Ext5Field::new(fp0);
     let num_cts = state_cts.len();
     let num_polys = 2 * num_cts;
     let gspec = ExactGarnerSpec::new(params);
     let state_commitment = compute_state_handles_commitment(state_handles);
+    let state_commitment_400 = compute_state_commitment_400(state_handles, state_cts);
 
     let poly_garner = public_garner_digits(params, state_cts);
     let poly_slots = num_polys * 15;
     let mult_slots = TABLE_SIZE.div_ceil(n);
     let gm_specs = vec![GMaskSpec61::new("state_hvzk_sc", log_n, 2)];
-    let mut gmask = GMask61::sample(ef, gm_specs.clone(), &mut PcsRng::from_seed([0; 32]));
-    // Sample every base-field coordinate separately by rejection, avoiding modular-reduction bias.
+    let mut gmask = GMask61Ext5::sample(ef, gm_specs.clone(), &mut PcsRng::from_seed([0; 32]));
     let mut entropy = std::io::BufReader::new(
         std::fs::File::open("/dev/urandom")
             .map_err(|e| ContinualGdnError::InvalidWhirProof(e.to_string()))?,
@@ -1388,7 +1340,6 @@ pub fn prove_continual_whir_state_bundle(
         }
     }
 
-    // 2. Build `D1b` LogUp-GKR lookup entries across all `num_polys * 27` `[0, 2^20)` columns:
     let mut descs = Vec::with_capacity(num_polys * 27);
     for p_idx in 0..num_polys {
         build_garner15_lookup_descs(&gspec, &fp0, p_idx * 15, &mut descs);
@@ -1423,30 +1374,36 @@ pub fn prove_continual_whir_state_bundle(
     }
     gmask.write_to_slots(&mut flat[off_gm * n..], n);
 
-    let shape = WhirShape61::for_len(&fp0, flat.len(), log_n, WHIR_T_QUERIES_128, WHIR_BLOWUP);
-    let pcs = WhirCommittedPcs61::commit_with_shape(
+    let shape = WhirShape61Ext5::for_len(
+        &fp0,
+        flat.len(),
+        log_n,
+        WHIR_EXT5_T_QUERIES_266,
+        WHIR_EXT5_BLOWUP,
+    );
+    let pcs = WhirCommittedPcs61Ext5::commit_with_shape(
         fp0,
         shape,
         &flat,
         PcsRng::from_seed(os_csprng_seed32()),
     );
 
-    let (ctx, r_qp) = derive_state_whir_fs_points(params, &state_commitment, &pcs.root);
+    let (ctx, r_qp_reps) =
+        derive_state_whir_fs_points_v3(params, &state_commitment, &state_commitment_400, &pcs.root);
 
-    let lu_cfg = LogUpConfig::MonolithicC4;
-    let logup_proof = prove_logup_gkr_with_mults(&fp0, &lookup_entries, &mults, lu_cfg, &ctx);
+    let logup_proof = prove_logup_gkr_ext5_with_mults(&ef, &lookup_entries, &mults, &ctx);
 
-    // 3. Prove `GMask61` HVZK (`TVD == 0`) blinded sumcheck over `slot 0`:
+    // Prove `GMask61Ext5` HVZK (`TVD == 0`) blinded sumcheck over `slot 0`:
     let slot0 = &flat[0..n];
     let unmasked_slot0_sum = slot0.iter().fold(0u64, |a, &b| fp0.add(a, b));
-    let mut tr_gm = PcsTranscript::new("CONTINUAL_STATE_GMASK61", fp0.p, &pcs.root, &ctx);
+    let mut tr_gm = PcsTranscript512::new("CONTINUAL_STATE_GMASK61_EXT5", fp0.p, &pcs.root, &ctx);
     let gmask_sum = gmask.hypercube_sum("state_hvzk_sc");
-    tr_gm.absorb_ext3(&gmask_sum);
-    let mut rho = tr_gm.squeeze_ext3(&ef, 900);
-    if rho == [0, 0, 0] {
-        rho = [1, 0, 0];
+    tr_gm.absorb_ext5(&gmask_sum);
+    let mut rho = tr_gm.squeeze_ext5(&ef, 900);
+    if rho == [0; 5] {
+        rho = [1, 0, 0, 0, 0];
     }
-    let mut cur_tbl: Vec<Ext3> = slot0.iter().map(|&v| [v, 0, 0]).collect();
+    let mut cur_tbl: Vec<Ext5> = slot0.iter().map(|&v| [v, 0, 0, 0, 0]).collect();
     let mut r_chals = Vec::with_capacity(log_n);
     let mut gmask_rounds = Vec::with_capacity(log_n);
     for rd in 0..log_n {
@@ -1460,9 +1417,9 @@ pub fn prove_continual_whir_state_bundle(
         let blinded =
             gmask.blind_round_poly("state_hvzk_sc", rd, &r_chals, rho, &[s0, s1, ef.zero()]);
         for ck in &blinded {
-            tr_gm.absorb_ext3(ck);
+            tr_gm.absorb_ext5(ck);
         }
-        let r_i = tr_gm.squeeze_ext3(&ef, 901 + rd as u64);
+        let r_i = tr_gm.squeeze_ext5(&ef, 901 + rd as u64);
         gmask_rounds.push(blinded);
         r_chals.push(r_i);
         cur_tbl = (0..half)
@@ -1478,101 +1435,117 @@ pub fn prove_continual_whir_state_bundle(
     let g_at_r = gmask.eval_at("state_hvzk_sc", &r_chals);
     let gmask_terminal_masked = ef.add(f_at_r, ef.mul(rho, g_at_r));
 
-    // 4. Assemble all `SlotLinearClaim`s: 3-prime `Qp` ciphertext consistency + LogUp leaf welds + `GMask61` HVZK weld!
-    let (mut v_fams, p0_vf, p12_map) = build_state_garner_v_families(params, &r_qp);
-    let mut claims = Vec::new();
-    let mut p0_poly_evals = Vec::with_capacity(num_polys);
-    let mut p12_poly_subsums = Vec::with_capacity(num_polys * 2);
+    // Assemble `SlotLinearClaim`s across all `STATE_RQP_REPS = 6` points per prime in parallel:
+    let (mut v_fams, rep_meta) = build_state_garner_v_families_multi(params, &r_qp_reps);
+    let mut claims = Vec::with_capacity(STATE_RQP_REPS * num_polys * 7 + 32);
+    let mut p0_poly_evals = Vec::with_capacity(STATE_RQP_REPS * num_polys);
+    let mut p12_poly_subsums = Vec::with_capacity(STATE_RQP_REPS * num_polys * 2);
 
-    for p_idx in 0..num_polys {
-        let base = p_idx * 15;
-        let mut ev0 = 0u64;
-        let mut terms0 = Vec::with_capacity(4);
-        for m in 0..4 {
-            let vfi = p0_vf[m];
-            let dm = fp0.dot(&flat[(base + m) * n..(base + m + 1) * n], &v_fams[vfi]);
-            ev0 = fp0.add(ev0, dm);
-            terms0.push((vfi, vec![(base + m, 1u64)]));
-        }
-        p0_poly_evals.push(ev0);
-        claims.push(SlotLinearClaim {
-            terms: terms0,
-            rhs: ev0,
-        });
-
-        for p12_li in &p12_map {
-            let mut sub = [0u64; 3];
-            for b in 0..3 {
-                let mut acc = 0u64;
-                let mut terms_b = Vec::new();
-                for (m, p12_m) in p12_li.iter().enumerate() {
-                    if m % 5 == 4 {
-                        continue;
-                    }
-                    let vfi = p12_m[b];
-                    acc += fp0.dot(&flat[(base + m) * n..(base + m + 1) * n], &v_fams[vfi]);
-                    terms_b.push((vfi, vec![(base + m, 1u64)]));
+    for &(p0_vf, p12_map) in &rep_meta {
+        let per_poly: Vec<(u64, [[u64; 3]; 2])> = (0..num_polys)
+            .into_par_iter()
+            .map(|p_idx| {
+                let base = p_idx * 15;
+                let mut ev0 = 0u64;
+                for &vfi in &p0_vf {
+                    let m = vfi - p0_vf[0];
+                    let dm = fp0.dot(&flat[(base + m) * n..(base + m + 1) * n], &v_fams[vfi]);
+                    ev0 = fp0.add(ev0, dm);
                 }
-                sub[b] = acc;
-                claims.push(SlotLinearClaim {
-                    terms: terms_b,
-                    rhs: acc,
-                });
-            }
-            p12_poly_subsums.push(sub);
-        }
-    }
-
-    // Discharge `D1b` LogUp-GKR leaf evaluations:
-    let (wit_zs, z_tab) = replay_logup_terminal_points_local(&fp0, &logup_proof, &ctx)
-        .map_err(ContinualGdnError::InvalidWhirProof)?;
-    let cols_per_chunk = match lu_cfg {
-        LogUpConfig::BatchedC3 { chunk_log2: cl } => (1usize << cl) / n,
-        LogUpConfig::MonolithicC4 => descs.len(),
-    };
-    for (b_idx, w_prf) in logup_proof.witness_trees.iter().enumerate() {
-        let zw = &wit_zs[b_idx];
-        let v_idx = v_fams.len();
-        v_fams.push(build_eq_le_local(&fp0, &zw[..log_n]));
-        let eq_hi = build_eq_le_local(&fp0, &zw[log_n..]);
-        let start_col = b_idx * cols_per_chunk;
-        let act_cols = w_prf.active_len / n;
-        let mut const_acc = 0u64;
-        let mut slot_map: BTreeMap<usize, u64> = BTreeMap::new();
-        for s in 0..act_cols {
-            let w_hi = eq_hi[s];
-            let desc = &descs[start_col + s];
-            const_acc = fp0.add(const_acc, fp0.mul(w_hi, desc.const_offset));
-            for &(slot, c_val) in &desc.terms {
-                let add_w = fp0.mul(w_hi, c_val);
-                let e = slot_map.entry(slot).or_insert(0);
-                *e = fp0.add(*e, add_w);
-            }
-        }
-        claims.push(SlotLinearClaim::single_vec(
-            v_idx,
-            slot_map.into_iter().collect(),
-            fp0.sub(w_prf.leaf_payload_eval, const_acc),
-        ));
-    }
-    {
-        let v_tab_idx = v_fams.len();
-        v_fams.push(build_eq_le_local(&fp0, &z_tab[..log_n]));
-        let eq_tab_hi = build_eq_le_local(&fp0, &z_tab[log_n..TABLE_LOG2]);
-        let tab_terms: Vec<(usize, u64)> = (0..mult_slots)
-            .map(|s| {
-                let w = eq_tab_hi.get(s).copied().unwrap_or(0);
-                (off_mult + s, w)
+                let mut subs = [[0u64; 3]; 2];
+                for (li, p12_li) in p12_map.iter().enumerate() {
+                    for b in 0..3 {
+                        let mut acc = 0u64;
+                        for (m, p12_m) in p12_li.iter().enumerate() {
+                            if m % 5 == 4 {
+                                continue;
+                            }
+                            let vfi = p12_m[b];
+                            acc += fp0.dot(&flat[(base + m) * n..(base + m + 1) * n], &v_fams[vfi]);
+                        }
+                        subs[li][b] = acc;
+                    }
+                }
+                (ev0, subs)
             })
             .collect();
-        claims.push(SlotLinearClaim::single_vec(
-            v_tab_idx,
-            tab_terms,
-            logup_proof.table_tree.leaf_payload_eval,
-        ));
+
+        for (p_idx, (ev0, subs)) in per_poly.into_iter().enumerate() {
+            let base = p_idx * 15;
+            let terms0: Vec<(usize, Vec<(usize, u64)>)> =
+                (0..4).map(|m| (p0_vf[m], vec![(base + m, 1u64)])).collect();
+            p0_poly_evals.push(ev0);
+            claims.push(SlotLinearClaim {
+                terms: terms0,
+                rhs: ev0,
+            });
+            for (li, p12_li) in p12_map.iter().enumerate() {
+                for (b, &rhs_b) in subs[li].iter().enumerate() {
+                    let mut terms_b = Vec::with_capacity(12);
+                    for (m, p12_m) in p12_li.iter().enumerate() {
+                        if m % 5 == 4 {
+                            continue;
+                        }
+                        terms_b.push((p12_m[b], vec![(base + m, 1u64)]));
+                    }
+                    claims.push(SlotLinearClaim {
+                        terms: terms_b,
+                        rhs: rhs_b,
+                    });
+                }
+                p12_poly_subsums.push(subs[li]);
+            }
+        }
     }
 
-    // Discharge `GMask61` HVZK (`TVD == 0`) sumcheck weld on `slot 0`:
+    // Discharge `LogUpExt5Proof` witness & table `Ext5` leaf MLEs:
+    let (wit_zs, z_tab) = verify_logup_gkr_ext5(&ef, &logup_proof, &ctx, None)
+        .map_err(ContinualGdnError::InvalidWhirProof)?;
+    {
+        let w_prf = &logup_proof.witness_trees[0];
+        let zw = &wit_zs[0];
+        let eq_hi = ef.build_eq_le(&zw[log_n..]);
+        let mut const_acc = ef.zero();
+        let mut slot_ext_map: BTreeMap<usize, Ext5> = BTreeMap::new();
+        for (s, desc) in descs.iter().enumerate() {
+            let w_hi = eq_hi[s];
+            const_acc = ef.add(const_acc, ef.scale(w_hi, desc.const_offset));
+            for &(slot, c_val) in &desc.terms {
+                let add_w = ef.scale(w_hi, c_val);
+                let entry = slot_ext_map.entry(slot).or_insert_with(|| ef.zero());
+                *entry = ef.add(*entry, add_w);
+            }
+        }
+        append_ext5_slot_mle_claims(
+            &ef,
+            n,
+            &zw[..log_n],
+            &slot_ext_map,
+            ef.sub(w_prf.leaf_payload_eval, const_acc),
+            &mut v_fams,
+            &mut claims,
+        );
+    }
+    {
+        let eq_tab_hi = ef.build_eq_le(&z_tab[log_n..TABLE_LOG2]);
+        let mut tab_ext_map: BTreeMap<usize, Ext5> = BTreeMap::new();
+        for s in 0..mult_slots {
+            if let Some(&w) = eq_tab_hi.get(s) {
+                tab_ext_map.insert(off_mult + s, w);
+            }
+        }
+        append_ext5_slot_mle_claims(
+            &ef,
+            n,
+            &z_tab[..log_n],
+            &tab_ext_map,
+            logup_proof.table_tree.leaf_payload_eval,
+            &mut v_fams,
+            &mut claims,
+        );
+    }
+
+    // Discharge `GMask61Ext5` HVZK (`TVD == 0`) sumcheck weld on `slot 0`:
     let v_ones = v_fams.len();
     v_fams.push(vec![1u64; n]);
     claims.push(SlotLinearClaim::single_vec(
@@ -1580,7 +1553,7 @@ pub fn prove_continual_whir_state_bundle(
         vec![(0, 1)],
         unmasked_slot0_sum,
     ));
-    GMask61::append_hvzk_terminal_weld_for_spec(
+    GMask61Ext5::append_hvzk_terminal_weld_for_spec(
         &ef,
         &gm_specs,
         "state_hvzk_sc",
@@ -1595,7 +1568,7 @@ pub fn prove_continual_whir_state_bundle(
         &mut claims,
     );
 
-    bind_public_digits(params, &ctx, &poly_garner, &mut v_fams, &mut claims);
+    bind_public_digits_v3(params, &ctx, &poly_garner, &mut v_fams, &mut claims);
     let whir_opening = pcs.open_whir_slot_claims(log_n, &v_fams, &claims, &ctx);
 
     Ok(ContinualWhirStateBundle {
@@ -1606,6 +1579,7 @@ pub fn prove_continual_whir_state_bundle(
         t_queries: pcs.shape.t_queries as u16,
         blow: pcs.shape.blow as u8,
         state_commitment,
+        state_commitment_400,
         pcs_root: pcs.root,
         p0_poly_evals,
         p12_poly_subsums,
@@ -1618,21 +1592,20 @@ pub fn prove_continual_whir_state_bundle(
     })
 }
 
-/// Standalone Zero-Witness Verifier for serialized `ContinualWhirStateBundle` (`0` secret key access!):
-/// Verifies full-RNS ciphertext handle binding, `>= 122.0`-bit `D1b` LogUp-GKR zero-slack `Exact-Garner-15`
-/// range proofs, `GMask61` (`TVD == 0`) sumcheck rounds, `>= 128`-bit `WhirPcs61` opening, and 3-prime
-/// `Qp` polynomial consistency!
-pub fn verify_continual_whir_state_bytes(
+/// Standalone Zero-Witness Verifier returning `(rbr_whir_bits, rbr_logup_bits, qrom_bits)`:
+/// Enforces `>= 265`-bit RBR AND `>= 128`-bit `[CDHZ25]` QROM across every soundness component!
+pub fn verify_continual_whir_state_bytes_full(
     params: &HoistedParams,
     expected_handles: &[[u8; 32]],
     state_cts: &[Ct],
     proof_bytes: &[u8],
-) -> Result<(f64, f64)> {
+) -> Result<(f64, f64, f64)> {
+    let _ = (LogUpConfig::MonolithicC5, DIGEST400_LEN);
     let bundle = ContinualWhirStateBundle::from_bytes(proof_bytes, params)?;
     let n = params.n;
     let log_n = n.trailing_zeros() as usize;
     let fp0 = params.fp[0];
-    let ef = Ext3Field::new(fp0);
+    let ef = Ext5Field::new(fp0);
 
     if state_cts.len() != expected_handles.len() || bundle.num_cts != state_cts.len() {
         return Err(ContinualGdnError::InvalidWhirProof(
@@ -1648,23 +1621,27 @@ pub fn verify_continual_whir_state_bytes(
         }
     }
     let want_state_com = compute_state_handles_commitment(expected_handles);
-    if bundle.state_commitment != want_state_com {
+    let want_state_com400 = compute_state_commitment_400(expected_handles, state_cts);
+    if bundle.state_commitment != want_state_com || bundle.state_commitment_400 != want_state_com400
+    {
         return Err(ContinualGdnError::InvalidWhirProof(
-            "state_commitment mismatch".into(),
+            "state_commitment or state_commitment_400 mismatch".into(),
         ));
     }
 
-    if (bundle.t_queries as usize) < WHIR_T_QUERIES_128
+    if (bundle.t_queries as usize) < WHIR_EXT5_T_QUERIES_266
         || !(bundle.blow as usize).is_power_of_two()
-        || (bundle.blow as usize) < WHIR_BLOWUP
+        || (bundle.blow as usize) < WHIR_EXT5_BLOWUP
     {
         return Err(ContinualGdnError::InvalidWhirProof(
-            "WHIR security parameters below 128-bit floor".into(),
+            "WhirPcs61Ext5 security parameters below >=266b RBR / >=128b QROM floor".into(),
         ));
     }
 
     let num_polys = 2 * bundle.num_cts;
-    if bundle.p0_poly_evals.len() != num_polys || bundle.p12_poly_subsums.len() != num_polys * 2 {
+    if bundle.p0_poly_evals.len() != STATE_RQP_REPS * num_polys
+        || bundle.p12_poly_subsums.len() != STATE_RQP_REPS * num_polys * 2
+    {
         return Err(ContinualGdnError::InvalidWhirProof(
             "poly evaluation vector length mismatch".into(),
         ));
@@ -1680,46 +1657,32 @@ pub fn verify_continual_whir_state_bytes(
         ));
     }
 
-    let (ctx, r_qp) =
-        derive_state_whir_fs_points(params, &bundle.state_commitment, &bundle.pcs_root);
+    let (ctx, r_qp_reps) = derive_state_whir_fs_points_v3(
+        params,
+        &bundle.state_commitment,
+        &bundle.state_commitment_400,
+        &bundle.pcs_root,
+    );
 
-    if bundle.logup_proof.config != LogUpConfig::MonolithicC4 {
-        return Err(ContinualGdnError::InvalidWhirProof(
-            "expected four global lookup challenges".into(),
-        ));
-    }
     if bundle.logup_proof.total_lookups != num_polys * 27 * n {
         return Err(ContinualGdnError::InvalidWhirProof(
-            "LogUp total_lookups mismatch".into(),
+            "LogUpExt5 total_lookups mismatch".into(),
         ));
     }
-    let lu = &bundle.logup_proof;
-    let cap = match lu.config {
-        LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => lu.total_lookups.next_power_of_two(),
-    };
-    if lu.witness_trees.len() != lu.total_lookups.div_ceil(cap)
-        || lu.witness_trees.iter().enumerate().any(|(i, tree)| {
-            let active = (lu.total_lookups - i * cap).min(cap);
-            tree.active_len != active
-                || tree.depth != active.max(2).next_power_of_two().ilog2() as usize
-        })
-        || lu.table_tree.depth != TABLE_LOG2
-        || lu.table_tree.active_len != TABLE_SIZE
-    {
-        return Err(ContinualGdnError::InvalidWhirProof(
-            "incorrect lookup tree partition".into(),
-        ));
-    }
-    verify_logup_gkr(&fp0, &bundle.logup_proof, &ctx, None)
+    let (wit_zs, z_tab) = verify_logup_gkr_ext5(&ef, &bundle.logup_proof, &ctx, None)
         .map_err(ContinualGdnError::InvalidWhirProof)?;
 
-    // 2. Verify `GMask61` (`TVD == 0`) sumcheck rounds:
-    let mut tr_gm = PcsTranscript::new("CONTINUAL_STATE_GMASK61", fp0.p, &bundle.pcs_root, &ctx);
-    let (rho_v, r_chals_v, term_v) = verify_gmask61_rounds(
+    // Verify `GMask61Ext5` (`TVD == 0`) sumcheck rounds:
+    let mut tr_gm = PcsTranscript512::new(
+        "CONTINUAL_STATE_GMASK61_EXT5",
+        fp0.p,
+        &bundle.pcs_root,
+        &ctx,
+    );
+    let (rho_v, r_chals_v, term_v) = verify_gmask61_ext5_rounds(
         &ef,
         &mut tr_gm,
-        [bundle.unmasked_slot0_sum, 0, 0],
+        [bundle.unmasked_slot0_sum, 0, 0, 0, 0],
         bundle.gmask_sum,
         &bundle.gmask_rounds,
         2,
@@ -1728,26 +1691,25 @@ pub fn verify_continual_whir_state_bytes(
     .map_err(ContinualGdnError::InvalidWhirProof)?;
     if term_v != bundle.gmask_terminal_masked {
         return Err(ContinualGdnError::InvalidWhirProof(
-            "GMask61 terminal_masked mismatch".into(),
+            "GMask61Ext5 terminal_masked mismatch".into(),
         ));
     }
 
-    // 3. Reconstruct `SlotLinearClaim`s and verify `WhirPcs61` opening:
     let gspec = ExactGarnerSpec::new(params);
     let poly_slots = num_polys * 15;
     let mult_slots = TABLE_SIZE.div_ceil(n);
     let gm_specs = vec![GMaskSpec61::new("state_hvzk_sc", log_n, 2)];
-    let gm_dummy = GMask61::sample(ef, gm_specs.clone(), &mut PcsRng::from_seed([0u8; 32]));
+    let gm_dummy = GMask61Ext5::sample(ef, gm_specs.clone(), &mut PcsRng::from_seed([0u8; 32]));
     let off_mult = poly_slots;
     let off_gm = off_mult + mult_slots;
     let total_slots = off_gm + gm_dummy.num_slots(n);
 
-    let shape = WhirShape61::for_len(
+    let shape = WhirShape61Ext5::for_len(
         &fp0,
         total_slots * n,
         log_n,
-        WHIR_T_QUERIES_128,
-        WHIR_BLOWUP,
+        WHIR_EXT5_T_QUERIES_266,
+        WHIR_EXT5_BLOWUP,
     );
     if (
         bundle.mr as usize,
@@ -1757,35 +1719,39 @@ pub fn verify_continual_whir_state_bytes(
     ) != (shape.mr, shape.mc, shape.t_queries, shape.blow)
     {
         return Err(ContinualGdnError::InvalidWhirProof(
-            "noncanonical opening geometry".into(),
+            "noncanonical WhirShape61Ext5 opening geometry".into(),
         ));
     }
-    let (bciks_b, dkt_b, _, _) = shape.soundness_bits();
+    let (rbr_whir_b, qrom_whir_b, _) = shape.soundness_bits();
 
-    let (mut v_fams, p0_vf, p12_map) = build_state_garner_v_families(params, &r_qp);
-    let mut claims = Vec::new();
-    for p_idx in 0..num_polys {
-        let base = p_idx * 15;
-        let terms0: Vec<(usize, Vec<(usize, u64)>)> =
-            (0..4).map(|m| (p0_vf[m], vec![(base + m, 1u64)])).collect();
-        claims.push(SlotLinearClaim {
-            terms: terms0,
-            rhs: bundle.p0_poly_evals[p_idx],
-        });
-        for (li, p12_li) in p12_map.iter().enumerate() {
-            let sub = bundle.p12_poly_subsums[2 * p_idx + li];
-            for (b, &rhs_b) in sub.iter().enumerate() {
-                let mut terms_b = Vec::new();
-                for (m, p12_m) in p12_li.iter().enumerate() {
-                    if m % 5 == 4 {
-                        continue;
+    let (mut v_fams, rep_meta) = build_state_garner_v_families_multi(params, &r_qp_reps);
+    let mut claims = Vec::with_capacity(STATE_RQP_REPS * num_polys * 7 + 32);
+    for (rep, &(p0_vf, p12_map)) in rep_meta.iter().enumerate() {
+        let p0_off = rep * num_polys;
+        let p12_off = rep * num_polys * 2;
+        for p_idx in 0..num_polys {
+            let base = p_idx * 15;
+            let terms0: Vec<(usize, Vec<(usize, u64)>)> =
+                (0..4).map(|m| (p0_vf[m], vec![(base + m, 1u64)])).collect();
+            claims.push(SlotLinearClaim {
+                terms: terms0,
+                rhs: bundle.p0_poly_evals[p0_off + p_idx],
+            });
+            for (li, p12_li) in p12_map.iter().enumerate() {
+                let sub = bundle.p12_poly_subsums[p12_off + 2 * p_idx + li];
+                for (b, &rhs_b) in sub.iter().enumerate() {
+                    let mut terms_b = Vec::with_capacity(12);
+                    for (m, p12_m) in p12_li.iter().enumerate() {
+                        if m % 5 == 4 {
+                            continue;
+                        }
+                        terms_b.push((p12_m[b], vec![(base + m, 1u64)]));
                     }
-                    terms_b.push((p12_m[b], vec![(base + m, 1u64)]));
+                    claims.push(SlotLinearClaim {
+                        terms: terms_b,
+                        rhs: rhs_b,
+                    });
                 }
-                claims.push(SlotLinearClaim {
-                    terms: terms_b,
-                    rhs: rhs_b,
-                });
             }
         }
     }
@@ -1794,73 +1760,58 @@ pub fn verify_continual_whir_state_bytes(
     for p_idx in 0..num_polys {
         build_garner15_lookup_descs(&gspec, &fp0, p_idx * 15, &mut descs);
     }
-    let (wit_zs, z_tab) = replay_logup_terminal_points_local(&fp0, &bundle.logup_proof, &ctx)
-        .map_err(ContinualGdnError::InvalidWhirProof)?;
-    let cols_per_chunk = match bundle.logup_proof.config {
-        LogUpConfig::BatchedC3 { chunk_log2: cl } => (1usize << cl) / n,
-        LogUpConfig::MonolithicC4 => descs.len(),
-    };
-    if wit_zs.len() != bundle.logup_proof.witness_trees.len() {
-        return Err(ContinualGdnError::InvalidWhirProof(
-            "LogUp witness_trees count mismatch".into(),
-        ));
-    }
-    let mut covered_cols = 0usize;
-    for (b_idx, w_prf) in bundle.logup_proof.witness_trees.iter().enumerate() {
-        let zw = &wit_zs[b_idx];
-        if w_prf.active_len % n != 0 {
+    {
+        let w_prf = &bundle.logup_proof.witness_trees[0];
+        let zw = &wit_zs[0];
+        if zw.len() < log_n {
             return Err(ContinualGdnError::InvalidWhirProof(
-                "non-slot-aligned LogUp chunk".into(),
+                "LogUpExt5 zw dimension too small".into(),
             ));
         }
-        let act_cols = w_prf.active_len / n;
-        let start_col = b_idx * cols_per_chunk;
-        if start_col + act_cols > descs.len() || zw.len() < log_n {
+        let eq_hi = ef.build_eq_le(&zw[log_n..]);
+        if eq_hi.len() < descs.len() {
             return Err(ContinualGdnError::InvalidWhirProof(
-                "LogUp chunk exceeds descriptor table".into(),
+                "LogUpExt5 eq_hi smaller than descriptor count".into(),
             ));
         }
-        covered_cols += act_cols;
-        let v_idx = v_fams.len();
-        v_fams.push(build_eq_le_local(&fp0, &zw[..log_n]));
-        let eq_hi = build_eq_le_local(&fp0, &zw[log_n..]);
-        let mut const_acc = 0u64;
-        let mut slot_map: BTreeMap<usize, u64> = BTreeMap::new();
-        for s in 0..act_cols {
-            let w_hi = *eq_hi
-                .get(s)
-                .ok_or_else(|| ContinualGdnError::InvalidWhirProof("eq_hi bounds".into()))?;
-            let desc = &descs[start_col + s];
-            const_acc = fp0.add(const_acc, fp0.mul(w_hi, desc.const_offset));
+        let mut const_acc = ef.zero();
+        let mut slot_ext_map: BTreeMap<usize, Ext5> = BTreeMap::new();
+        for (s, desc) in descs.iter().enumerate() {
+            let w_hi = eq_hi[s];
+            const_acc = ef.add(const_acc, ef.scale(w_hi, desc.const_offset));
             for &(slot, c_val) in &desc.terms {
-                let add_w = fp0.mul(w_hi, c_val);
-                let e = slot_map.entry(slot).or_insert(0);
-                *e = fp0.add(*e, add_w);
+                let add_w = ef.scale(w_hi, c_val);
+                let entry = slot_ext_map.entry(slot).or_insert_with(|| ef.zero());
+                *entry = ef.add(*entry, add_w);
             }
         }
-        claims.push(SlotLinearClaim::single_vec(
-            v_idx,
-            slot_map.into_iter().collect(),
-            fp0.sub(w_prf.leaf_payload_eval, const_acc),
-        ));
-    }
-    if covered_cols != descs.len() {
-        return Err(ContinualGdnError::InvalidWhirProof(
-            "LogUp chunks did not cover all Exact-Garner-15 descriptors".into(),
-        ));
+        append_ext5_slot_mle_claims(
+            &ef,
+            n,
+            &zw[..log_n],
+            &slot_ext_map,
+            ef.sub(w_prf.leaf_payload_eval, const_acc),
+            &mut v_fams,
+            &mut claims,
+        );
     }
     {
-        let v_tab_idx = v_fams.len();
-        v_fams.push(build_eq_le_local(&fp0, &z_tab[..log_n]));
-        let eq_tab_hi = build_eq_le_local(&fp0, &z_tab[log_n..TABLE_LOG2]);
-        let tab_terms: Vec<(usize, u64)> = (0..mult_slots)
-            .map(|s| (off_mult + s, eq_tab_hi.get(s).copied().unwrap_or(0)))
-            .collect();
-        claims.push(SlotLinearClaim::single_vec(
-            v_tab_idx,
-            tab_terms,
+        let eq_tab_hi = ef.build_eq_le(&z_tab[log_n..TABLE_LOG2]);
+        let mut tab_ext_map: BTreeMap<usize, Ext5> = BTreeMap::new();
+        for s in 0..mult_slots {
+            if let Some(&w) = eq_tab_hi.get(s) {
+                tab_ext_map.insert(off_mult + s, w);
+            }
+        }
+        append_ext5_slot_mle_claims(
+            &ef,
+            n,
+            &z_tab[..log_n],
+            &tab_ext_map,
             bundle.logup_proof.table_tree.leaf_payload_eval,
-        ));
+            &mut v_fams,
+            &mut claims,
+        );
     }
 
     let v_ones = v_fams.len();
@@ -1870,7 +1821,7 @@ pub fn verify_continual_whir_state_bytes(
         vec![(0, 1)],
         bundle.unmasked_slot0_sum,
     ));
-    GMask61::append_hvzk_terminal_weld_for_spec(
+    GMask61Ext5::append_hvzk_terminal_weld_for_spec(
         &ef,
         &gm_specs,
         "state_hvzk_sc",
@@ -1885,14 +1836,14 @@ pub fn verify_continual_whir_state_bytes(
         &mut claims,
     );
 
-    bind_public_digits(
+    bind_public_digits_v3(
         params,
         &ctx,
         &public_garner_digits(params, state_cts),
         &mut v_fams,
         &mut claims,
     );
-    verify_whir_pcs61(
+    verify_whir_pcs61_ext5(
         &fp0,
         &shape,
         &bundle.pcs_root,
@@ -1904,45 +1855,83 @@ pub fn verify_continual_whir_state_bytes(
     )
     .map_err(ContinualGdnError::InvalidWhirProof)?;
 
-    // 4. Check 3-prime `Qp` polynomial evaluations `u(r_k) - floor(Q/2) * ones(r_k) == ct(r_k) (mod q_k)`:
-    for (k_idx, &r) in r_qp.iter().enumerate() {
-        let fpk = &params.fp[k_idx];
-        let ones = fpk.ones_eval(n, r);
-        let hq_shift = fpk.mul(params.half_q_mod_p[k_idx], ones);
-        for (ct_i, st_ct) in state_cts.iter().enumerate().take(bundle.num_cts) {
-            for comp in 0..2 {
-                let p_idx = 2 * ct_i + comp;
-                let u_ev = if k_idx == 0 {
-                    bundle.p0_poly_evals[p_idx]
-                } else {
-                    combine_21b_mod_local(fpk, &bundle.p12_poly_subsums[2 * p_idx + (k_idx - 1)])
-                };
-                let lifted_ev = fpk.sub(u_ev, hq_shift);
-                let ct_slice = if comp == 0 {
-                    &st_ct.c0[k_idx * n..(k_idx + 1) * n]
-                } else {
-                    &st_ct.c1[k_idx * n..(k_idx + 1) * n]
-                };
-                let want_ev = fpk.eval_poly(ct_slice, r);
-                if lifted_ev != want_ev {
-                    return Err(ContinualGdnError::InvalidWhirProof(format!(
-                        "state polynomial evaluation mismatch vs public Ct at slice {ct_i}, comp {comp}, q_{k_idx}"
-                    )));
+    // Check 3-prime `Qp` polynomial evaluations across all `STATE_RQP_REPS = 6` points in parallel!
+    let rqp_err = (0..STATE_RQP_REPS).into_par_iter().find_map_any(|rep| {
+        let r_qp = &r_qp_reps[rep];
+        let p0_off = rep * num_polys;
+        let p12_off = rep * num_polys * 2;
+        for (k_idx, &r) in r_qp.iter().enumerate() {
+            let fpk = &params.fp[k_idx];
+            let ones = fpk.ones_eval(n, r);
+            let hq_shift = fpk.mul(params.half_q_mod_p[k_idx], ones);
+            for (ct_i, st_ct) in state_cts.iter().enumerate().take(bundle.num_cts) {
+                for comp in 0..2 {
+                    let p_idx = 2 * ct_i + comp;
+                    let u_ev = if k_idx == 0 {
+                        bundle.p0_poly_evals[p0_off + p_idx]
+                    } else {
+                        combine_21b_mod_local(
+                            fpk,
+                            &bundle.p12_poly_subsums[p12_off + 2 * p_idx + (k_idx - 1)],
+                        )
+                    };
+                    let lifted_ev = fpk.sub(u_ev, hq_shift);
+                    let ct_slice = if comp == 0 {
+                        &st_ct.c0[k_idx * n..(k_idx + 1) * n]
+                    } else {
+                        &st_ct.c1[k_idx * n..(k_idx + 1) * n]
+                    };
+                    let want_ev = fpk.eval_poly(ct_slice, r);
+                    if lifted_ev != want_ev {
+                        return Some(format!(
+                            "state polynomial evaluation mismatch vs public Ct at rep {rep}, slice {ct_i}, comp {comp}, q_{k_idx}"
+                        ));
+                    }
                 }
             }
         }
+        None
+    });
+    if let Some(msg) = rqp_err {
+        return Err(ContinualGdnError::InvalidWhirProof(msg));
     }
 
-    // Root bound for the rational multiset equality with honest evaluations, excluding poles.
-    // GKR checks and the opening protocol have their own soundness terms.
-    let degree_bound = lu.total_lookups + TABLE_SIZE;
-    let logup_b = 4.0 * ((fp0.p as f64) / degree_bound as f64).log2();
-    if bciks_b.min(dkt_b).min(logup_b) < 122.0 {
-        return Err(ContinualGdnError::InvalidWhirProof(
-            "state opening profile below 122 bits".into(),
-        ));
+    let log_ext5 = 5.0 * (fp0.p as f64).log2();
+    let degree_bound = (bundle.logup_proof.total_lookups + TABLE_SIZE) as f64;
+    let rbr_logup_root = log_ext5 - degree_bound.log2();
+    let rbr_logup_gkr = log_ext5 - (3.0 * 32.0f64).log2();
+    let rbr_logup_b = rbr_logup_root.min(rbr_logup_gkr);
+
+    let rbr_bind_b = (PUBLIC_DIGIT_BIND_REPS as f64) * ((fp0.p as f64) * 0.5).log2();
+    let min_q = params.qp[2] as f64;
+    let rbr_rqp_b =
+        (STATE_RQP_REPS as f64) * (min_q / ((n.saturating_sub(1).max(1)) as f64)).log2();
+
+    let rbr_min = rbr_whir_b.min(rbr_logup_b).min(rbr_bind_b).min(rbr_rqp_b);
+    let merkle_qrom_b = (DIGEST400_LEN as f64 * 8.0) / 3.0; // 133.33 bits
+    let qrom_min = qrom_whir_b.min(rbr_min * 0.5).min(merkle_qrom_b);
+
+    if rbr_min < 265.0 || qrom_min < 128.0 {
+        return Err(ContinualGdnError::InvalidWhirProof(format!(
+            "state opening profile below >=265b RBR / >=128b QROM (rbr={rbr_min:.2}, qrom={qrom_min:.2})"
+        )));
     }
-    Ok((bciks_b.min(dkt_b), logup_b))
+    Ok((
+        rbr_whir_b.min(rbr_bind_b).min(rbr_rqp_b),
+        rbr_logup_b,
+        qrom_min,
+    ))
+}
+
+pub fn verify_continual_whir_state_bytes(
+    params: &HoistedParams,
+    expected_handles: &[[u8; 32]],
+    state_cts: &[Ct],
+    proof_bytes: &[u8],
+) -> Result<(f64, f64)> {
+    let (w, l, _) =
+        verify_continual_whir_state_bytes_full(params, expected_handles, state_cts, proof_bytes)?;
+    Ok((w, l))
 }
 
 // ================================================================================================
@@ -1983,16 +1972,10 @@ fn batched_noise_flooded_e2s_ct3(
         }
     }
 
-    let mut out_all = Vec::with_capacity(m_cnt);
-    for idx in 0..m_cnt {
-        let sub_tag = format!("{tag}_b{idx}");
-        let sh = quorum
-            .cluster
-            .e2s_ct3(&handles[idx], &cts[idx], &slot_lists[idx], &sub_tag)
-            .map_err(ContinualGdnError::InvalidCrossingProof)?;
-        out_all.push(sh);
-    }
-    Ok(out_all)
+    quorum
+        .cluster
+        .e2s_ct3_batch(handles, cts, slot_lists, tag)
+        .map_err(ContinualGdnError::InvalidCrossingProof)
 }
 
 // ================================================================================================
@@ -2046,6 +2029,7 @@ pub struct ContinualAdaptMetrics {
     pub hoisted_whir_sample_bytes: usize,
     pub soundness_whir_bits: f64,
     pub soundness_logup_bits: f64,
+    pub soundness_qrom_bits: f64,
     pub peak_rss_mib: f64,
 }
 
@@ -2061,6 +2045,7 @@ pub struct W0UnlearnMetrics {
     pub whir_proof_bytes: usize,
     pub soundness_whir_bits: f64,
     pub soundness_logup_bits: f64,
+    pub soundness_qrom_bits: f64,
     pub peak_rss_mib: f64,
 }
 
@@ -2302,18 +2287,15 @@ impl DarkB61GdnResident {
             &format!("refresh_c{chunk_id}"),
         )?;
 
-        let mut fresh_cts = Vec::with_capacity(total_cts);
-        let mut fresh_hs = Vec::with_capacity(total_cts);
-        for (b, sh_vec) in shares_all.into_iter().enumerate() {
-            let pairs: Vec<(usize, SharedScalar)> =
-                active_slots.iter().copied().zip(sh_vec).collect();
-            let (ct_new, h_new) = quorum
-                .cluster
-                .s2e_encrypt_slots(&pairs, &format!("refresh_s2e_c{chunk_id}_b{b}"))
-                .map_err(ContinualGdnError::InvalidSpdzMac)?;
-            fresh_cts.push(ct_new);
-            fresh_hs.push(h_new);
-        }
+        let refresh_batch: Vec<Vec<(usize, SharedScalar)>> = shares_all
+            .into_iter()
+            .map(|sh_vec| active_slots.iter().copied().zip(sh_vec).collect())
+            .collect();
+        let fresh_pairs = quorum
+            .cluster
+            .s2e_encrypt_slots_batch(&refresh_batch, &format!("refresh_s2e_c{chunk_id}"))
+            .map_err(ContinualGdnError::InvalidSpdzMac)?;
+        let (fresh_cts, fresh_hs): (Vec<Ct>, Vec<[u8; 32]>) = fresh_pairs.into_iter().unzip();
 
         self.state_cts = fresh_cts;
         self.state_handles = fresh_hs;
@@ -2367,22 +2349,27 @@ impl DarkB61GdnResident {
         let pre_state_handles = self.state_handles.clone();
         let pre_state_commitment = self.state_commitment;
 
-        // Step 1: S2E-encrypt reverse-packed query keys `revK(k_{h, m})`:
+        // Step 1: Parallel S2E-encrypt reverse-packed query keys `revK(k_{h, m})`:
         let t_spdz0 = Instant::now();
-        let mut rev_k_cts = vec![Vec::with_capacity(tau); self.num_heads];
-        let mut rev_k_hs = vec![Vec::with_capacity(tau); self.num_heads];
-        for (h, head_steps) in spdz_heads.iter().enumerate() {
-            for (m, step) in head_steps.iter().enumerate() {
+        let mut rev_k_batch = Vec::with_capacity(self.num_heads * tau);
+        for head_steps in &spdz_heads {
+            for step in head_steps {
                 let slots: Vec<(usize, SharedScalar)> = (0..self.d_k)
                     .map(|c| ((self.d_k - 1) - c, step.k[c]))
                     .collect();
-                let (ct_kr, h_kr) = quorum
-                    .cluster
-                    .s2e_encrypt_slots(&slots, &format!("ep{episode_id}_revk_h{h}_m{m}"))
-                    .map_err(ContinualGdnError::InvalidSpdzMac)?;
-                rev_k_cts[h].push(ct_kr);
-                rev_k_hs[h].push(h_kr);
+                rev_k_batch.push(slots);
             }
+        }
+        let rev_k_flat = quorum
+            .cluster
+            .s2e_encrypt_slots_batch(&rev_k_batch, &format!("ep{episode_id}_revk_batch"))
+            .map_err(ContinualGdnError::InvalidSpdzMac)?;
+        let mut rev_k_cts = vec![Vec::with_capacity(tau); self.num_heads];
+        let mut rev_k_hs = vec![Vec::with_capacity(tau); self.num_heads];
+        for (idx, (ct_kr, h_kr)) in rev_k_flat.into_iter().enumerate() {
+            let h = idx / tau;
+            rev_k_cts[h].push(ct_kr);
+            rev_k_hs[h].push(h_kr);
         }
         let mut spdz_wy_cross_ms = t_spdz0.elapsed().as_secs_f64() * 1e3;
 
@@ -2506,44 +2493,46 @@ impl DarkB61GdnResident {
             episode_id,
         )?;
 
-        // S2E-encrypt secret gating scalars `Gamma_tau^{(h)} X^0`, stride-128 `tilde_u`, and contiguous `tilde_k_dec`:
+        // Parallel S2E-encrypt secret gating scalars `Gamma_tau^{(h)} X^0`, stride-128 `tilde_u`, and contiguous `tilde_k_dec`:
+        let mut step4_batch =
+            Vec::with_capacity(self.num_heads * (1 + tau * (1 + self.slices_per_head)));
+        for h in 0..self.num_heads {
+            step4_batch.push(vec![(0usize, gamma_chunk_sh[h])]);
+            for m in 0..tau {
+                let k_slots: Vec<(usize, SharedScalar)> =
+                    (0..self.d_k).map(|j| (j, k_dec_head_sh[h][m][j])).collect();
+                step4_batch.push(k_slots);
+                for s in 0..self.slices_per_head {
+                    let u_slots: Vec<(usize, SharedScalar)> = (0..self.slice_rows)
+                        .map(|i| (i * self.d_k, u_head_sh[h][m][s * self.slice_rows + i]))
+                        .collect();
+                    step4_batch.push(u_slots);
+                }
+            }
+        }
+        let step4_enc = quorum
+            .cluster
+            .s2e_encrypt_slots_batch(&step4_batch, &format!("ep{episode_id}_wy_s2e_batch"))
+            .map_err(ContinualGdnError::InvalidSpdzMac)?;
+
         let mut ct_gammas = Vec::with_capacity(self.num_heads);
         let mut h_gammas = Vec::with_capacity(self.num_heads);
         let mut ct_tilde_u = vec![Vec::with_capacity(tau); self.num_heads * self.slices_per_head];
         let mut h_tilde_u = vec![Vec::with_capacity(tau); self.num_heads * self.slices_per_head];
         let mut ct_tilde_k = vec![Vec::with_capacity(tau); self.num_heads];
         let mut h_tilde_k = vec![Vec::with_capacity(tau); self.num_heads];
-
+        let mut it4 = step4_enc.into_iter();
         for h in 0..self.num_heads {
-            let (ctg, hg) = quorum
-                .cluster
-                .s2e_encrypt_slots(
-                    &[(0usize, gamma_chunk_sh[h])],
-                    &format!("ep{episode_id}_gam_h{h}"),
-                )
-                .map_err(ContinualGdnError::InvalidSpdzMac)?;
+            let (ctg, hg) = it4.next().unwrap();
             ct_gammas.push(ctg);
             h_gammas.push(hg);
-
-            for m in 0..tau {
-                let k_slots: Vec<(usize, SharedScalar)> =
-                    (0..self.d_k).map(|j| (j, k_dec_head_sh[h][m][j])).collect();
-                let (ctk, hk) = quorum
-                    .cluster
-                    .s2e_encrypt_slots(&k_slots, &format!("ep{episode_id}_tk_h{h}_m{m}"))
-                    .map_err(ContinualGdnError::InvalidSpdzMac)?;
+            for _m in 0..tau {
+                let (ctk, hk) = it4.next().unwrap();
                 ct_tilde_k[h].push(ctk);
                 h_tilde_k[h].push(hk);
-
                 for s in 0..self.slices_per_head {
                     let b = h * self.slices_per_head + s;
-                    let u_slots: Vec<(usize, SharedScalar)> = (0..self.slice_rows)
-                        .map(|i| (i * self.d_k, u_head_sh[h][m][s * self.slice_rows + i]))
-                        .collect();
-                    let (ctu, hu) = quorum
-                        .cluster
-                        .s2e_encrypt_slots(&u_slots, &format!("ep{episode_id}_tu_b{b}_m{m}"))
-                        .map_err(ContinualGdnError::InvalidSpdzMac)?;
+                    let (ctu, hu) = it4.next().unwrap();
                     ct_tilde_u[b].push(ctu);
                     h_tilde_u[b].push(hu);
                 }
@@ -2673,7 +2662,7 @@ impl DarkB61GdnResident {
         // Optional sample `HoistedWhirBundle` (`DVFHEWH1` from `whir_pcs.rs`) on Head 0 stride-128 `ct × ct`:
         let mut hoisted_whir_sample_bytes = 0usize;
         if emit_sample_hoisted_whir {
-            let lu = LogUpConfig::MonolithicC4;
+            let lu = LogUpConfig::MonolithicC5;
             let (w_outs, w_bun, _, _) = prove_hoisted_whir(
                 &self.engine,
                 &delta_a_grids[0],
@@ -2733,12 +2722,13 @@ impl DarkB61GdnResident {
         let whir_prove_ms = t_wprv.elapsed().as_secs_f64() * 1e3;
 
         let t_wvfy = Instant::now();
-        let (soundness_whir_bits, soundness_logup_bits) = verify_continual_whir_state_bytes(
-            &self.params,
-            &next_state_hs,
-            &next_state_cts,
-            &whir_bytes,
-        )?;
+        let (soundness_whir_bits, soundness_logup_bits, soundness_qrom_bits) =
+            verify_continual_whir_state_bytes_full(
+                &self.params,
+                &next_state_hs,
+                &next_state_cts,
+                &whir_bytes,
+            )?;
         let whir_verify_ms = t_wvfy.elapsed().as_secs_f64() * 1e3;
 
         self.state_cts = next_state_cts;
@@ -2794,6 +2784,7 @@ impl DarkB61GdnResident {
                 hoisted_whir_sample_bytes,
                 soundness_whir_bits,
                 soundness_logup_bits,
+                soundness_qrom_bits,
                 peak_rss_mib,
             },
         ))
@@ -3065,29 +3056,35 @@ impl DarkB61GdnResident {
                 .spdz_mac_check(&format!("w0_orth_scale_ep{episode_id}"))
                 .map_err(ContinualGdnError::InvalidSpdzMac)?;
 
+            let mut orth_batch =
+                Vec::with_capacity(self.num_heads * tau_e * (1 + self.slices_per_head));
             for (h, u_scaled_h) in u_scaled_all.iter().enumerate() {
                 for (m, u_scaled_hm) in u_scaled_h.iter().enumerate() {
                     let k_slots: Vec<(usize, SharedScalar)> = (0..self.d_k)
                         .map(|j| (j, self.episodes[episode_id].spdz_k_dec_rows[h][m][j]))
                         .collect();
-                    let (ctk, hk) = quorum
-                        .cluster
-                        .s2e_encrypt_slots(&k_slots, &format!("w0_orth_tk_{episode_id}_{h}_{m}"))
-                        .map_err(ContinualGdnError::InvalidSpdzMac)?;
+                    orth_batch.push(k_slots);
+                    for s in 0..self.slices_per_head {
+                        let u_slots: Vec<(usize, SharedScalar)> = (0..self.slice_rows)
+                            .map(|i| (i * self.d_k, u_scaled_hm[s * self.slice_rows + i]))
+                            .collect();
+                        orth_batch.push(u_slots);
+                    }
+                }
+            }
+            let orth_enc = quorum
+                .cluster
+                .s2e_encrypt_slots_batch(&orth_batch, &format!("w0_orth_s2e_{episode_id}"))
+                .map_err(ContinualGdnError::InvalidSpdzMac)?;
+            let mut it_o = orth_enc.into_iter();
+            for h in 0..self.num_heads {
+                for _m in 0..tau_e {
+                    let (ctk, hk) = it_o.next().unwrap();
                     ct_tk[h].push(ctk);
                     h_tk[h].push(hk);
                     for s in 0..self.slices_per_head {
                         let b = h * self.slices_per_head + s;
-                        let u_slots: Vec<(usize, SharedScalar)> = (0..self.slice_rows)
-                            .map(|i| (i * self.d_k, u_scaled_hm[s * self.slice_rows + i]))
-                            .collect();
-                        let (ctu, hu) = quorum
-                            .cluster
-                            .s2e_encrypt_slots(
-                                &u_slots,
-                                &format!("w0_orth_tu_{episode_id}_{b}_{m}"),
-                            )
-                            .map_err(ContinualGdnError::InvalidSpdzMac)?;
+                        let (ctu, hu) = it_o.next().unwrap();
                         ct_tu[b].push(ctu);
                         h_tu[b].push(hu);
                     }
@@ -3184,12 +3181,13 @@ impl DarkB61GdnResident {
         let whir_prove_ms = t_wprv.elapsed().as_secs_f64() * 1e3;
 
         let t_wvfy = Instant::now();
-        let (soundness_whir_bits, soundness_logup_bits) = verify_continual_whir_state_bytes(
-            &self.params,
-            &unlearned_hs,
-            &unlearned_cts,
-            &whir_bytes,
-        )?;
+        let (soundness_whir_bits, soundness_logup_bits, soundness_qrom_bits) =
+            verify_continual_whir_state_bytes_full(
+                &self.params,
+                &unlearned_hs,
+                &unlearned_cts,
+                &whir_bytes,
+            )?;
         let whir_verify_ms = t_wvfy.elapsed().as_secs_f64() * 1e3;
 
         self.state_cts = unlearned_cts;
@@ -3221,6 +3219,7 @@ impl DarkB61GdnResident {
                 whir_proof_bytes: whir_bytes.len(),
                 soundness_whir_bits,
                 soundness_logup_bits,
+                soundness_qrom_bits,
                 peak_rss_mib,
             },
         ))
@@ -3353,18 +3352,15 @@ impl DarkB61GdnResident {
                     &sls,
                     &format!("w0_rep_ref_{episode_id}_{cid}"),
                 )?;
-                let mut f_cts = Vec::with_capacity(cur_cts.len());
-                let mut f_hs = Vec::with_capacity(cur_cts.len());
-                for (b, sv) in sh_all.into_iter().enumerate() {
-                    let pairs: Vec<(usize, SharedScalar)> =
-                        active_slots.iter().copied().zip(sv).collect();
-                    let (cn, hn) = quorum
-                        .cluster
-                        .s2e_encrypt_slots(&pairs, &format!("w0_rep_s2e_{episode_id}_{cid}_{b}"))
-                        .map_err(ContinualGdnError::InvalidSpdzMac)?;
-                    f_cts.push(cn);
-                    f_hs.push(hn);
-                }
+                let ref_batch: Vec<Vec<(usize, SharedScalar)>> = sh_all
+                    .into_iter()
+                    .map(|sv| active_slots.iter().copied().zip(sv).collect())
+                    .collect();
+                let ref_enc = quorum
+                    .cluster
+                    .s2e_encrypt_slots_batch(&ref_batch, &format!("w0_rep_s2e_{episode_id}_{cid}"))
+                    .map_err(ContinualGdnError::InvalidSpdzMac)?;
+                let (f_cts, f_hs): (Vec<Ct>, Vec<[u8; 32]>) = ref_enc.into_iter().unzip();
                 cur_cts = f_cts;
                 cur_hs = f_hs;
                 cur_com = compute_state_handles_commitment(&cur_hs);
@@ -3402,20 +3398,25 @@ impl DarkB61GdnResident {
                 })
                 .collect();
 
-            let mut rev_k_cts = vec![Vec::with_capacity(tau_c); self.num_heads];
-            let mut rev_k_hs = vec![Vec::with_capacity(tau_c); self.num_heads];
-            for (h, spdz_h) in spdz_in.iter().enumerate() {
-                for (m, step) in spdz_h.iter().enumerate() {
+            let mut rev_k_batch = Vec::with_capacity(self.num_heads * tau_c);
+            for spdz_h in &spdz_in {
+                for step in spdz_h {
                     let slots: Vec<(usize, SharedScalar)> = (0..self.d_k)
                         .map(|c| ((self.d_k - 1) - c, step.k[c]))
                         .collect();
-                    let (ct_kr, h_kr) = quorum
-                        .cluster
-                        .s2e_encrypt_slots(&slots, &format!("w0rep_{episode_id}_c{cid}_rk_{h}_{m}"))
-                        .map_err(ContinualGdnError::InvalidSpdzMac)?;
-                    rev_k_cts[h].push(ct_kr);
-                    rev_k_hs[h].push(h_kr);
+                    rev_k_batch.push(slots);
                 }
+            }
+            let rev_k_enc = quorum
+                .cluster
+                .s2e_encrypt_slots_batch(&rev_k_batch, &format!("w0rep_{episode_id}_c{cid}_rk"))
+                .map_err(ContinualGdnError::InvalidSpdzMac)?;
+            let mut rev_k_cts = vec![Vec::with_capacity(tau_c); self.num_heads];
+            let mut rev_k_hs = vec![Vec::with_capacity(tau_c); self.num_heads];
+            for (idx, (ct_kr, h_kr)) in rev_k_enc.into_iter().enumerate() {
+                let h = idx / tau_c;
+                rev_k_cts[h].push(ct_kr);
+                rev_k_hs[h].push(h_kr);
             }
 
             let read_tasks: Vec<(usize, usize)> = (0..self.num_heads)
@@ -3600,41 +3601,39 @@ impl DarkB61GdnResident {
                 .spdz_mac_check(&format!("w0rep_mac_{episode_id}_c{cid}"))
                 .map_err(ContinualGdnError::InvalidSpdzMac)?;
 
+            let mut rep_batch =
+                Vec::with_capacity(self.num_heads * (1 + tau_c * (1 + self.slices_per_head)));
             for h in 0..self.num_heads {
-                let (ctg, hg) = quorum
-                    .cluster
-                    .s2e_encrypt_slots(
-                        &[(0usize, cached_gammas[h])],
-                        &format!("w0rep_g_{episode_id}_{cid}_{h}"),
-                    )
-                    .map_err(ContinualGdnError::InvalidSpdzMac)?;
-                ct_gammas.push(ctg);
-                h_gammas.push(hg);
-                let mut h_tk_h = Vec::with_capacity(tau_c);
+                rep_batch.push(vec![(0usize, cached_gammas[h])]);
                 for m in 0..tau_c {
                     let k_slots: Vec<(usize, SharedScalar)> =
                         (0..self.d_k).map(|j| (j, kdec_all[h][m][j])).collect();
-                    let (ctk, hk) = quorum
-                        .cluster
-                        .s2e_encrypt_slots(
-                            &k_slots,
-                            &format!("w0rep_tk_{episode_id}_{cid}_{h}_{m}"),
-                        )
-                        .map_err(ContinualGdnError::InvalidSpdzMac)?;
-                    ct_tk[h].push(ctk);
-                    h_tk_h.push(hk);
+                    rep_batch.push(k_slots);
                     for s in 0..self.slices_per_head {
-                        let b = h * self.slices_per_head + s;
                         let u_slots: Vec<(usize, SharedScalar)> = (0..self.slice_rows)
                             .map(|i| (i * self.d_k, u_all[h][m][s * self.slice_rows + i]))
                             .collect();
-                        let (ctu, hu) = quorum
-                            .cluster
-                            .s2e_encrypt_slots(
-                                &u_slots,
-                                &format!("w0rep_tu_{episode_id}_{cid}_{b}_{m}"),
-                            )
-                            .map_err(ContinualGdnError::InvalidSpdzMac)?;
+                        rep_batch.push(u_slots);
+                    }
+                }
+            }
+            let rep_enc = quorum
+                .cluster
+                .s2e_encrypt_slots_batch(&rep_batch, &format!("w0rep_wy_s2e_{episode_id}_{cid}"))
+                .map_err(ContinualGdnError::InvalidSpdzMac)?;
+            let mut it_r = rep_enc.into_iter();
+            for (h, ct_tk_h) in ct_tk.iter_mut().enumerate().take(self.num_heads) {
+                let (ctg, hg) = it_r.next().unwrap();
+                ct_gammas.push(ctg);
+                h_gammas.push(hg);
+                let mut h_tk_h = Vec::with_capacity(tau_c);
+                for _m in 0..tau_c {
+                    let (ctk, hk) = it_r.next().unwrap();
+                    ct_tk_h.push(ctk);
+                    h_tk_h.push(hk);
+                    for s in 0..self.slices_per_head {
+                        let b = h * self.slices_per_head + s;
+                        let (ctu, hu) = it_r.next().unwrap();
                         ct_tu[b].push(ctu);
                         h_tu[b].push(hu);
                     }
@@ -3780,8 +3779,8 @@ impl DarkB61GdnResident {
         let whir_prove_ms = t_wprv.elapsed().as_secs_f64() * 1e3;
 
         let t_wvfy = Instant::now();
-        let (soundness_whir_bits, soundness_logup_bits) =
-            verify_continual_whir_state_bytes(&self.params, &cur_hs, &cur_cts, &whir_bytes)?;
+        let (soundness_whir_bits, soundness_logup_bits, soundness_qrom_bits) =
+            verify_continual_whir_state_bytes_full(&self.params, &cur_hs, &cur_cts, &whir_bytes)?;
         let whir_verify_ms = t_wvfy.elapsed().as_secs_f64() * 1e3;
 
         for (cid, cts, hs, com, delta, delta_hs, u, k) in revised {
@@ -3826,6 +3825,7 @@ impl DarkB61GdnResident {
                 whir_proof_bytes: whir_bytes.len(),
                 soundness_whir_bits,
                 soundness_logup_bits,
+                soundness_qrom_bits,
                 peak_rss_mib,
             },
         ))

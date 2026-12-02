@@ -1,15 +1,18 @@
 #![deny(warnings)]
-//! Wave 11 Lane 5 Integration, Adversarial Falsifier, & Full `N = 8192` `Qwen3.5-0.8B` (`16 × 128 × 128`)
+//! Integration, Adversarial Falsifier, & Full `N = 8192` `Qwen3.5-0.8B` (`16 × 128 × 128`)
 //! Benchmark Suite for `DarkB61GdnResident` (`dark_gdn_continual.rs`).
 
+use darkvfhe::cert::ct3_handle;
+use darkvfhe::dark_gdn::{verify_pd_batch_succinct_proof, ThreeCustodianCluster};
 use darkvfhe::dark_gdn_continual::{
-    cleartext_multihead_seq, verify_continual_whir_state_bytes, ContinualActionTag,
-    ContinualCustodyQuorum, ContinualGdnError, DarkB61GdnResident, GdnChunkPlain, GdnHeadStepPlain,
-    QWEN35_GDN_DK, QWEN35_GDN_DV, QWEN35_GDN_HEADS, QWEN35_STATE_CTS,
+    cleartext_multihead_seq, verify_continual_whir_state_bytes,
+    verify_continual_whir_state_bytes_full, ContinualActionTag, ContinualCustodyQuorum,
+    ContinualGdnError, DarkB61GdnResident, GdnChunkPlain, GdnHeadStepPlain, QWEN35_GDN_DK,
+    QWEN35_GDN_DV, QWEN35_GDN_HEADS, QWEN35_STATE_CTS,
 };
-use darkvfhe::rns_hoist::HoistedEngine;
-use darkvfhe::succinct_pcs::{Ext3Field, PcsRng};
-use darkvfhe::whir_pcs::{GMask61, GMaskSpec61};
+use darkvfhe::rns_hoist::{Ct3, HoistedEngine};
+use darkvfhe::succinct_pcs::{Ext3Field, Ext5Field, PcsRng};
+use darkvfhe::whir_pcs::{GMask61, GMask61Ext5, GMaskSpec61};
 use darkvfhe::HoistedParams;
 use std::sync::Arc;
 use std::time::Instant;
@@ -580,20 +583,75 @@ fn verify_zero_tvd_full_rank_f_p(ef: &Ext3Field, spec: &GMaskSpec61) -> usize {
     rank
 }
 
+fn verify_zero_tvd_full_rank_ext5_f_p(ef: &Ext5Field, spec: &GMaskSpec61) -> usize {
+    let fp = ef.fp;
+    let mut rng = PcsRng::from_seed([43; 32]);
+    let challenges: Vec<_> = (0..spec.num_rounds)
+        .map(|i| {
+            let mut r = [0; 5];
+            rng.fill_fp_row(&fp, i as u64, &mut r);
+            r
+        })
+        .collect();
+    let mut mask = GMask61Ext5::sample(*ef, vec![spec.clone()], &mut rng);
+    let cols = mask.num_fp_cells();
+    let rows = 5 * (1 + spec.deg * spec.num_rounds);
+    let mut matrix = vec![vec![0; cols]; rows];
+    for col in 0..cols {
+        mask.coeffs.fill([0; 5]);
+        mask.coeffs[col / 5][col % 5] = 1;
+        let mut observed = mask.hypercube_sum(&spec.name).to_vec();
+        for i in 0..spec.num_rounds {
+            let poly = mask.round_poly(&spec.name, i, &challenges[..i]);
+            observed.extend(poly[0]);
+            observed.extend(poly[2..].iter().flatten());
+        }
+        for (row, value) in matrix.iter_mut().zip(observed) {
+            row[col] = value;
+        }
+    }
+    let mut rank = 0;
+    for col in 0..cols {
+        let Some(pivot) = (rank..rows).find(|&r| matrix[r][col] != 0) else {
+            continue;
+        };
+        matrix.swap(rank, pivot);
+        let inverse = fp.inv(matrix[rank][col]);
+        let (above, below) = matrix.split_at_mut(rank + 1);
+        for row in below {
+            let factor = fp.mul(row[col], inverse);
+            for c in col..cols {
+                row[c] = fp.sub(row[c], fp.mul(factor, above[rank][c]));
+            }
+        }
+        rank += 1;
+    }
+    rank
+}
+
 #[test]
 fn test_whir_gmask61_tvd_zero_and_proof_tamper_soundness() {
     let params = Arc::new(HoistedParams::for_ring(64));
     let engine = Arc::new(HoistedEngine::new(params.clone()));
     let ef = Ext3Field::new(params.fp[0]);
+    let ef5 = Ext5Field::new(params.fp[0]);
 
-    // 1. Verify full `F_p`-rank (`TVD == 0`) of `GMask61` blinders for `state_hvzk_sc` (`d = 2`):
+    // 1. Verify full `F_p`-rank (`TVD == 0`) of BOTH `GMask61` (`Ext3`) and `GMask61Ext5` (`Ext5`) blinders:
     let spec_small = GMaskSpec61::new("state_hvzk_sc", 6, 2);
     let rank_small = verify_zero_tvd_full_rank_f_p(&ef, &spec_small);
     assert_eq!(rank_small, 3 * (2 * 6 + 1));
+    assert_eq!(
+        verify_zero_tvd_full_rank_ext5_f_p(&ef5, &spec_small),
+        5 * (2 * 6 + 1)
+    );
 
     let spec_n8192 = GMaskSpec61::new("state_hvzk_sc", 13, 2);
     let rank_n8192 = verify_zero_tvd_full_rank_f_p(&ef, &spec_n8192);
     assert_eq!(rank_n8192, 3 * (2 * 13 + 1));
+    assert_eq!(
+        verify_zero_tvd_full_rank_ext5_f_p(&ef5, &spec_n8192),
+        5 * (2 * 13 + 1)
+    );
 
     // 2. Verify tamper rejection across every section of serialized `ContinualWhirStateBundle`:
     let mut quorum =
@@ -602,13 +660,14 @@ fn test_whir_gmask61_tvd_zero_and_proof_tamper_soundness() {
     let (resident, bundle, valid_bytes) =
         DarkB61GdnResident::initialize(&mut quorum, &s0).expect("init");
 
-    verify_continual_whir_state_bytes(
+    let (w_rbr, l_rbr, qrom_b) = verify_continual_whir_state_bytes_full(
         &params,
         resident.handles(),
         resident.ciphertexts(),
         &valid_bytes,
     )
     .expect("valid bytes must verify");
+    assert!(w_rbr >= 265.0 && l_rbr >= 265.0 && qrom_b >= 128.0);
 
     let mut malformed = bundle.clone();
     malformed.mr = 255;
@@ -654,7 +713,7 @@ fn test_whir_gmask61_tvd_zero_and_proof_tamper_soundness() {
     )
     .is_err());
 
-    // 2d. Tampered `GMask61` round polynomial:
+    // 2d. Tampered `GMask61Ext5` round polynomial:
     let mut bad_gm = bundle.clone();
     bad_gm.gmask_rounds[0][1][0] = (bad_gm.gmask_rounds[0][1][0] + 1) % params.fp[0].p;
     let bad_gm_bytes = bad_gm.to_bytes(params.fp[0].p);
@@ -666,10 +725,10 @@ fn test_whir_gmask61_tvd_zero_and_proof_tamper_soundness() {
     )
     .is_err());
 
-    // 2e. Tampered `LogUpGkrProof` root:
+    // 2e. Tampered `LogUpExt5Proof` root:
     let mut bad_lu = bundle.clone();
-    bad_lu.logup_proof.table_tree.roots[0][0] =
-        (bad_lu.logup_proof.table_tree.roots[0][0] + 1) % params.fp[0].p;
+    bad_lu.logup_proof.table_tree.root[0][0] =
+        (bad_lu.logup_proof.table_tree.root[0][0] + 1) % params.fp[0].p;
     let bad_lu_bytes = bad_lu.to_bytes(params.fp[0].p);
     assert!(verify_continual_whir_state_bytes(
         &params,
@@ -679,7 +738,7 @@ fn test_whir_gmask61_tvd_zero_and_proof_tamper_soundness() {
     )
     .is_err());
 
-    // 2f. Tampered `WhirOpeningBundle61` fiber bytes:
+    // 2f. Tampered `WhirOpeningBundle61Ext5` fiber bytes:
     let mut bad_tail = valid_bytes.clone();
     let tail_idx = bad_tail.len() - 17;
     bad_tail[tail_idx] ^= 0x01;
@@ -701,6 +760,135 @@ fn test_whir_gmask61_tvd_zero_and_proof_tamper_soundness() {
         &trailing
     )
     .is_err());
+}
+
+/// Adversarial test proving that if even `1` handle out of `32` in a batch is unverified or tampered,
+/// ALL `3` custodians abort IMMEDIATELY before computing a single partial decryption, AND that
+/// `verify_pd_batch_succinct_proof` rejects any forged partial decryption share in a 32-batch!
+#[test]
+fn test_batch_32_c8_abort_and_pd_batch_tamper_falsifiers() {
+    let params = Arc::new(HoistedParams::for_ring(64));
+    let engine = Arc::new(HoistedEngine::new(params.clone()));
+    let mut cluster = ThreeCustodianCluster::setup(params.clone(), engine.clone(), [0x71u8; 32]);
+    let n = params.n;
+
+    let mut rng = PcsRng::from_seed([0x22u8; 32]);
+    let mut cts = Vec::with_capacity(32);
+    let mut handles = Vec::with_capacity(32);
+    let mut masks = Vec::with_capacity(32);
+    for idx in 0..32usize {
+        let mut plain = vec![0u64; n];
+        plain[0] = (idx as u64 * 13 + 7) % params.t;
+        plain[1] = (idx as u64 * 29 + 3) % params.t;
+        let ct2 = cluster.pub_key.encrypt_pk(&plain, &mut rng);
+        let ct3 = Ct3 {
+            c0: ct2.c0,
+            c1: ct2.c1,
+            c2: vec![0u64; 3 * n],
+        };
+        handles.push(ct3_handle(&ct3));
+        cts.push(ct3);
+        masks.push(cluster.pub_key.encrypt_pk(&vec![0u64; n], &mut rng));
+    }
+
+    // Register ONLY 31 out of 32 handles (`idx = 19` is UNVERIFIED!):
+    for (idx, &hd) in handles.iter().enumerate() {
+        if idx == 19 {
+            continue;
+        }
+        for cust in &mut cluster.custodians {
+            cust.register_verified_input_handle(hd);
+        }
+    }
+
+    // 1. Direct custodian `partial_decrypt_ct3_batch_checked`: ALL 3 custodians MUST abort immediately!
+    for p in 0..3 {
+        let err = cluster.custodians[p]
+            .partial_decrypt_ct3_batch_checked(&engine, &handles, &cts, &masks, "c8_batch32_unv")
+            .expect_err("custodian must refuse 32-batch when 1 of 32 handles is unverified");
+        assert!(err.contains("C8 ABORT"), "got: {err}");
+    }
+    let slot_lists = vec![vec![0usize, 1usize]; 32];
+    let e2s_err = cluster
+        .e2s_ct3_batch(&handles, &cts, &slot_lists, "c8_e2s32_unv")
+        .expect_err("e2s_ct3_batch must abort when 1 of 32 handles is unverified");
+    assert!(e2s_err.contains("C8 ABORT"), "got: {e2s_err}");
+    assert_eq!(
+        cluster.total_e2s_crossings, 0,
+        "zero crossings may execute when C8 aborts!"
+    );
+
+    // 2. Now register `handles[19]`, tamper 1 residue of `cts[27]` (`c1[0]`), and verify ALL 3 custodians abort!
+    for cust in &mut cluster.custodians {
+        cust.register_verified_input_handle(handles[19]);
+    }
+    let mut tampered_cts = cts.clone();
+    tampered_cts[27].c1[0] = (tampered_cts[27].c1[0] + 1) % params.qp[0];
+    for p in 0..3 {
+        let err = cluster.custodians[p]
+            .partial_decrypt_ct3_batch_checked(
+                &engine,
+                &handles,
+                &tampered_cts,
+                &masks,
+                "c8_batch32_tampered",
+            )
+            .expect_err("custodian must refuse 32-batch when 1 of 32 ciphertexts is tampered");
+        assert!(err.contains("C8 ABORT"), "got: {err}");
+    }
+
+    // 3. Honest 32-batch `e2s_ct3_batch` succeeds and matches cleartext bit-for-bit:
+    let sh_batch = cluster
+        .e2s_ct3_batch(&handles, &cts, &slot_lists, "honest_e2s32")
+        .expect("honest 32-batch E2S must succeed");
+    assert_eq!(sh_batch.len(), 32);
+    for (idx, sh_pair) in sh_batch.iter().enumerate() {
+        let opened = cluster
+            .open_verified_output(sh_pair, &format!("chk_{idx}"))
+            .expect("SPDZ MAC valid");
+        assert_eq!(opened[0], (idx as u64 * 13 + 7) % params.t);
+        assert_eq!(opened[1], (idx as u64 * 29 + 3) % params.t);
+    }
+
+    // 4. Forged `partial_rns_batch[31][0] + 1` in `PdBatchSuccinctProof` MUST be rejected by `verify_pd_batch_succinct_proof`:
+    let zero_masks: Vec<_> = (0..32)
+        .map(|_| darkstep::bfv::Ct {
+            c0: vec![0u64; 3 * n],
+            c1: vec![0u64; 3 * n],
+        })
+        .collect();
+    let mut prf0 = cluster.custodians[0]
+        .partial_decrypt_ct3_batch_checked(&engine, &handles, &cts, &zero_masks, "batch_vfy")
+        .expect("honest batch PD");
+    verify_pd_batch_succinct_proof(
+        &params,
+        0,
+        &cluster.custodians[0].key_pcs_root,
+        &cluster.custodians[0].key_pcs_shape,
+        cluster.custodians[0].smudge_bound,
+        cluster.custodians[0].smudge_top_bits,
+        &cts,
+        "batch_vfy",
+        &prf0,
+    )
+    .expect("honest PdBatchSuccinctProof must verify");
+
+    prf0.partial_rns_batch[31][0] = (prf0.partial_rns_batch[31][0] + 1) % params.qp[0];
+    assert!(
+        verify_pd_batch_succinct_proof(
+            &params,
+            0,
+            &cluster.custodians[0].key_pcs_root,
+            &cluster.custodians[0].key_pcs_shape,
+            cluster.custodians[0].smudge_bound,
+            cluster.custodians[0].smudge_top_bits,
+            &cts,
+            "batch_vfy",
+            &prf0,
+        )
+        .is_err(),
+        "verify_pd_batch_succinct_proof must reject +1 forged partial decryption share at idx 31!"
+    );
 }
 
 #[test]
@@ -770,8 +958,9 @@ fn bench_full_qwen35_b61_n8192_dark_gdn_resident() {
         .expect("N=8192 ep0 tau=2 WY adapt");
     let ep0_total_ms = t_ep0.elapsed().as_secs_f64() * 1e3;
     eprintln!("ep0_total complete in {ep0_total_ms:.2} ms");
-    assert!(ep0_metrics.soundness_whir_bits >= 128.0);
-    assert!(ep0_metrics.soundness_logup_bits >= 122.0);
+    assert!(ep0_metrics.soundness_whir_bits >= 265.0);
+    assert!(ep0_metrics.soundness_logup_bits >= 265.0);
+    assert!(ep0_metrics.soundness_qrom_bits >= 128.0);
     verify_continual_whir_state_bytes(
         &params,
         resident.handles(),
@@ -895,7 +1084,9 @@ fn bench_full_qwen35_b61_n8192_dark_gdn_resident() {
         "N=8192 WY chunk replay from ep1 checkpoint must equal cleartext [tomb(ep0), ep2] with max |diff| = 0"
     );
 
-    println!("\n==================== WAVE 11 B61 DARK-GDN CONTINUAL RESIDENT BENCHMARK ====================");
+    println!(
+        "\n==================== B61 DARK-GDN CONTINUAL RESIDENT BENCHMARK ===================="
+    );
     println!(
         "Geometry: Qwen3.5-0.8B 16x128x128 = 262,144 fast weights in {} B61 N={} ciphertexts (t = {})",
         QWEN35_STATE_CTS, params.n, params.t
@@ -907,7 +1098,7 @@ fn bench_full_qwen35_b61_n8192_dark_gdn_resident() {
         gen_bytes.len()
     );
     println!(
-        "Adapt Ep0 (tau=2 WY, fresh): total={:.2} ms [read_prove={:.2} ms, spdz+cross={:.2} ms, adapt_prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | state_whir={} B | hoisted_whir_head0={} B | soundness=({:.2}b WHIR, {:.2}b LogUp) | peak_rss={:.1} MiB",
+        "Adapt Ep0 (tau=2 WY, fresh): total={:.2} ms [read_prove={:.2} ms, spdz+cross={:.2} ms, adapt_prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | state_whir={} B | hoisted_whir_head0={} B | soundness=({:.2}b WHIR RBR, {:.2}b LogUp RBR, {:.2}b QROM) | peak_rss={:.1} MiB",
         ep0_total_ms,
         ep0_metrics.read_prove_ms,
         ep0_metrics.spdz_wy_cross_ms,
@@ -919,10 +1110,11 @@ fn bench_full_qwen35_b61_n8192_dark_gdn_resident() {
         ep0_metrics.hoisted_whir_sample_bytes,
         ep0_metrics.soundness_whir_bits,
         ep0_metrics.soundness_logup_bits,
+        ep0_metrics.soundness_qrom_bits,
         ep0_metrics.peak_rss_mib
     );
     println!(
-        "Adapt Ep1 (tau=1 + depth-1 refresh): total={:.2} ms [read_prove={:.2} ms, spdz+cross={:.2} ms, adapt_prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | state_whir={} B | peak_rss={:.1} MiB",
+        "Adapt Ep1 (tau=1 + depth-1 refresh): total={:.2} ms [read_prove={:.2} ms, spdz+cross={:.2} ms, adapt_prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | state_whir={} B | soundness=({:.2}b RBR, {:.2}b QROM) | peak_rss={:.1} MiB",
         ep1_total_ms,
         ep1_metrics.read_prove_ms,
         ep1_metrics.spdz_wy_cross_ms,
@@ -931,26 +1123,32 @@ fn bench_full_qwen35_b61_n8192_dark_gdn_resident() {
         ep1_metrics.whir_prove_ms,
         ep1_metrics.whir_verify_ms,
         ep1_metrics.whir_proof_bytes,
+        ep1_metrics.soundness_whir_bits,
+        ep1_metrics.soundness_qrom_bits,
         ep1_metrics.peak_rss_mib
     );
     println!(
-        "W0 Unlearn Mode A (Orthogonal Fast Subtract, 262,144 weights): total={:.2} ms [exec+prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | proof={} B | peak_rss={:.1} MiB",
+        "W0 Unlearn Mode A (Orthogonal Fast Subtract, 262,144 weights): total={:.2} ms [exec+prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | proof={} B | soundness=({:.2}b RBR, {:.2}b QROM) | peak_rss={:.1} MiB",
         u0_total_ms,
         u0_metrics.unlearn_exec_and_prove_ms,
         u0_metrics.cert_verify_ms,
         u0_metrics.whir_prove_ms,
         u0_metrics.whir_verify_ms,
         u0_metrics.whir_proof_bytes,
+        u0_metrics.soundness_whir_bits,
+        u0_metrics.soundness_qrom_bits,
         u0_metrics.peak_rss_mib
     );
     println!(
-        "W0 Unlearn Mode B (Compressed WY Operator Replay, 262,144 weights): total={:.2} ms [exec+prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | proof={} B | peak_rss={:.1} MiB",
+        "W0 Unlearn Mode B (Compressed WY Operator Replay, 262,144 weights): total={:.2} ms [exec+prove={:.2} ms, cert_vfy={:.2} ms, whir_prove={:.2} ms, whir_vfy={:.2} ms] | proof={} B | soundness=({:.2}b RBR, {:.2}b QROM) | peak_rss={:.1} MiB",
         u1_total_ms,
         u1_metrics.unlearn_exec_and_prove_ms,
         u1_metrics.cert_verify_ms,
         u1_metrics.whir_prove_ms,
         u1_metrics.whir_verify_ms,
         u1_metrics.whir_proof_bytes,
+        u1_metrics.soundness_whir_bits,
+        u1_metrics.soundness_qrom_bits,
         u1_metrics.peak_rss_mib
     );
     println!(

@@ -1641,7 +1641,9 @@ pub fn verify_persistent_grid_range_proof(
 
     let chunk_cap = match prf.logup_proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => prf.logup_proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            prf.logup_proof.total_lookups.max(2).next_power_of_two()
+        }
     };
     let cols_per_chunk = chunk_cap / n;
 
@@ -2202,7 +2204,9 @@ pub fn prove_hoisted_succinct_bundle(
     // Append `D1b` LogUp-GKR terminal multilinear evaluation claims `(z_w, z_tab)` onto the SAME `claims` list!
     let chunk_cap = match logup_proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => logup_proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            logup_proof.total_lookups.max(2).next_power_of_two()
+        }
     };
     let cols_per_chunk = chunk_cap / n;
     let (wit_zs, z_tab) = extract_logup_terminal_points(&fp0, &logup_proof, &fs_witness_root)?;
@@ -2708,7 +2712,9 @@ pub fn verify_hoisted_succinct_bundle(
 
     let chunk_cap = match bundle.logup_proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => bundle.logup_proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            bundle.logup_proof.total_lookups.max(2).next_power_of_two()
+        }
     };
     let cols_per_chunk = chunk_cap / n;
     let (wit_zs, z_tab) =
@@ -3088,6 +3094,10 @@ fn write_logup_proof(prf: &LogUpGkrProof, out: &mut Vec<u8>) {
             out.push(1);
             out.push(0);
         }
+        LogUpConfig::MonolithicC5 => {
+            out.push(2);
+            out.push(0);
+        }
     }
     out.extend_from_slice(&(prf.total_lookups as u64).to_le_bytes());
     out.extend_from_slice(&prf.mult_commitment);
@@ -3106,6 +3116,7 @@ fn read_logup_proof(cur: &mut ByteReader<'_>, p0: u64) -> Result<LogUpGkrProof, 
             chunk_log2: cfg_arg as usize,
         },
         1 => LogUpConfig::MonolithicC4,
+        2 => LogUpConfig::MonolithicC5,
         _ => return Err("unknown LogUpConfig tag".into()),
     };
     let total_lookups = cur.read_u64()? as usize;

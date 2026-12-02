@@ -31,14 +31,15 @@ use crate::logup_gkr::{
 };
 use crate::rns_hoist::{Ct3, HoistedEngine, PrecomputedCt};
 use crate::succinct_pcs::{
-    bitlen_usize, multiproof_needed, radix2_ntt_natural, ByteReader, CosetDomain, Ext3, Ext3Field,
-    PcsRng, PcsTranscript, SlotLinearClaim,
+    bitlen_usize, finalize_sha512_400, multiproof_needed, radix2_ntt_natural, ByteReader,
+    CosetDomain, Digest400, Ext3, Ext3Field, Ext5, Ext5Field, PcsRng, PcsTranscript,
+    PcsTranscript512, SlotLinearClaim, DIGEST400_LEN,
 };
 use crate::{FastPrime61, HoistedParams};
 use darkstep::arith::invmod;
 use darkstep::bfv::Ct;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -5150,7 +5151,9 @@ pub fn prove_hoisted_whir(
 
     let chunk_cap = match logup_proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => logup_proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            logup_proof.total_lookups.max(2).next_power_of_two()
+        }
     };
     let cols_per_chunk = chunk_cap / n;
     let (wit_zs, z_tab) = extract_logup_terminal_points_61(&fp0, &logup_proof, &fs_witness_root)?;
@@ -5650,7 +5653,9 @@ pub fn verify_hoisted_whir_bundle(
 
     let chunk_cap = match bundle.logup_proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => bundle.logup_proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            bundle.logup_proof.total_lookups.max(2).next_power_of_two()
+        }
     };
     let cols_per_chunk = chunk_cap / n;
     let (wit_zs, z_tab) =
@@ -6088,6 +6093,10 @@ fn write_logup_whir(prf: &LogUpGkrProof, out: &mut Vec<u8>) {
             out.push(1);
             out.push(0);
         }
+        LogUpConfig::MonolithicC5 => {
+            out.push(2);
+            out.push(0);
+        }
     }
     out.extend_from_slice(&(prf.total_lookups as u64).to_le_bytes());
     out.extend_from_slice(&prf.mult_commitment);
@@ -6106,6 +6115,7 @@ fn read_logup_whir(cur: &mut ByteReader<'_>, p0: u64) -> Result<LogUpGkrProof, S
             chunk_log2: cfg_arg as usize,
         },
         1 => LogUpConfig::MonolithicC4,
+        2 => LogUpConfig::MonolithicC5,
         _ => return Err("unknown LogUpConfig tag".into()),
     };
     let total_lookups = cur.read_u64()? as usize;
@@ -6621,6 +6631,2995 @@ fn stream_level0_fiber_leaves(
 fn stream_level0_selected_columns(
     fp: &FastPrime61,
     shape: &WhirShape61,
+    ext: &[u64],
+    js: &[usize],
+) -> Vec<Vec<u64>> {
+    let lvl = &shape.level0;
+    let n_sub = 1usize << lvl.k_sub;
+    let mask_sub = n_sub - 1;
+    let (r_total, w0) = (shape.r_total, shape.w0);
+
+    let mut needed_cosets: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (out_idx, &j) in js.iter().enumerate() {
+        let tt = j >> lvl.k_sub;
+        let i_in = j & mask_sub;
+        needed_cosets.entry(tt).or_default().push((out_idx, i_in));
+    }
+
+    let tw = precompute_twiddles_61(fp, lvl);
+    let needed_vec: Vec<(usize, Vec<(usize, usize)>)> = needed_cosets.into_iter().collect();
+    let per_coset_cols: Vec<Vec<(usize, Vec<u64>)>> = needed_vec
+        .into_par_iter()
+        .map(|(tt, reqs)| {
+            let z_t = fp.pow(lvl.z, tt as u64);
+            let (z_i_pows, z_qn_pows) = build_coset_z_pows_61(fp, z_t, n_sub, w0);
+            let mut cols_local: Vec<Vec<u64>> = vec![Vec::with_capacity(r_total); reqs.len()];
+            let mut buf = vec![0u64; n_sub];
+            for r in 0..r_total {
+                let row = &ext[r * w0..(r + 1) * w0];
+                encode_row_on_coset_61(fp, row, n_sub, &z_i_pows, &z_qn_pows, &tw, &mut buf);
+                for (ri, &(_, i_in)) in reqs.iter().enumerate() {
+                    cols_local[ri].push(buf[i_in]);
+                }
+            }
+            reqs.into_iter()
+                .map(|(out_idx, _)| out_idx)
+                .zip(cols_local)
+                .collect()
+        })
+        .collect();
+
+    let mut out = vec![Vec::new(); js.len()];
+    for group in per_coset_cols {
+        for (out_idx, col) in group {
+            out[out_idx] = col;
+        }
+    }
+    out
+}
+
+// ================================================================================================
+// §7. Quintic `Ext5` (`|F_{p^5}| > 2^{304.99}`) + `Digest400` (`SHA-512/400`) Johnson-Radius WHIR
+//     & `GMask61Ext5` (`>= 266`-Bit RBR / `>= 128`-Bit `[CDHZ25]` QROM, `TVD == 0` HVZK)
+// ================================================================================================
+
+/// Default trajectory query count for `WhirPcs61Ext5` at `blow = 8` (`rate = 1/8`):
+/// - `[DKT26]` Thm 5.12 Zeroth-Order Johnson MCA (`m = 13..16`): `186 * 1.4491 = 269.5 bits` query RBR
+///   and `> 266.3 bits` algebraic RBR (`|Ext5| / E_0 < 2^{-266.3}`)!
+/// - `[CDHZ25]` QROM soundness: `min(266.3 / 2, 400 / 3) = 133.15 bits > 128 bits`!
+pub const WHIR_EXT5_T_QUERIES_266: usize = 186;
+pub const WHIR_EXT5_BLOWUP: usize = 8;
+/// `5` rows for internal `GMask61Ext5` + `5` rows for `Z_gm` rank-preserving pad + `5` rows for `P_prox` WHIR mask.
+pub const WHIR_EXTRA_EXT5_MASK_ROWS: usize = 15;
+
+pub fn pack_ext5_slice(ef_p: u64, xs: &[Ext5], out: &mut Vec<u8>) {
+    let _ = ef_p;
+    let mut flat = Vec::with_capacity(xs.len() * 5);
+    for e in xs {
+        flat.extend_from_slice(e);
+    }
+    pack_u64_bits_le(&flat, 61, out);
+}
+
+pub fn unpack_ext5_slice(
+    cur: &mut ByteReader<'_>,
+    max_ext_len: usize,
+    p: u64,
+) -> Result<Vec<Ext5>, String> {
+    let flat = unpack_u64_bits_le(cur, 61, max_ext_len.saturating_mul(5), p)?;
+    if !flat.len().is_multiple_of(5) {
+        return Err("packed Ext5 slice length not divisible by 5".into());
+    }
+    Ok(flat.as_chunks::<5>().0.to_vec())
+}
+
+#[inline]
+pub fn eval_poly_ext5(ef: &Ext5Field, coeffs: &[Ext5], x: Ext5) -> Ext5 {
+    let mut acc = ef.zero();
+    for &c in coeffs.iter().rev() {
+        acc = ef.add(ef.mul(acc, x), c);
+    }
+    acc
+}
+
+/// Separable masking polynomial family $g_{\text{name}}(x_0, \dots, x_{\ell-1}) = \sum_{j=0}^{\ell-1} g_j(x_j)$
+/// over quintic `Ext5 = F_{p^5}` (`|Ext5| > 2^{304.99}`), achieving exact `TVD == 0` full-transcript HVZK
+/// and `> 300`-bit RBR / `> 150`-bit QROM sumcheck soundness!
+#[derive(Clone, Debug)]
+pub struct GMask61Ext5 {
+    pub ef: Ext5Field,
+    pub specs: Vec<GMaskSpec61>,
+    offsets: BTreeMap<String, (usize, usize, usize)>,
+    pub coeffs: Vec<Ext5>,
+}
+
+impl GMask61Ext5 {
+    pub fn sample(ef: Ext5Field, specs: Vec<GMaskSpec61>, rng: &mut PcsRng) -> Self {
+        let mut offsets = BTreeMap::new();
+        let mut total_ext = 0usize;
+        for sp in &specs {
+            assert!(
+                !offsets.contains_key(&sp.name),
+                "duplicate GMaskSpec61 name {}",
+                sp.name
+            );
+            offsets.insert(sp.name.clone(), (total_ext, sp.num_rounds, sp.deg));
+            total_ext += sp.num_rounds * (sp.deg + 1);
+        }
+        let seed_blk = rng.next_block();
+        let mut raw_fp = vec![0u64; total_ext * 5];
+        fill_whir_mask_slice_61(&ef.fp, &seed_blk, 0x474D_4153_4B45_5835, &mut raw_fp);
+        let coeffs: Vec<Ext5> = raw_fp.as_chunks::<5>().0.to_vec();
+        GMask61Ext5 {
+            ef,
+            specs,
+            offsets,
+            coeffs,
+        }
+    }
+
+    #[inline]
+    pub fn num_fp_cells(&self) -> usize {
+        self.coeffs.len() * 5
+    }
+
+    #[inline]
+    pub fn num_slots(&self, n_slot: usize) -> usize {
+        self.num_fp_cells().div_ceil(n_slot)
+    }
+
+    pub fn write_to_slots(&self, dst: &mut [u64], n_slot: usize) {
+        let need = self.num_slots(n_slot) * n_slot;
+        assert!(dst.len() >= need);
+        dst[..need].fill(0);
+        for (i, c) in self.coeffs.iter().enumerate() {
+            for limb in 0..5 {
+                dst[5 * i + limb] = c[limb];
+            }
+        }
+    }
+
+    #[inline]
+    fn poly_slice(&self, name: &str, j: usize) -> &[Ext5] {
+        let &(off, l, deg) = self.offsets.get(name).expect("unknown GMask61Ext5 spec");
+        assert!(j < l);
+        let st = off + j * (deg + 1);
+        &self.coeffs[st..st + deg + 1]
+    }
+
+    pub fn hypercube_sum(&self, name: &str) -> Ext5 {
+        let &(_, l, _) = self.offsets.get(name).expect("unknown GMask61Ext5 spec");
+        let scale = self.ef.fp.pow(2, (l - 1) as u64);
+        let mut sum_01 = self.ef.zero();
+        for j in 0..l {
+            let c = self.poly_slice(name, j);
+            let mut gj1 = self.ef.zero();
+            for &ck in c {
+                gj1 = self.ef.add(gj1, ck);
+            }
+            sum_01 = self.ef.add(sum_01, self.ef.add(c[0], gj1));
+        }
+        self.ef.scale(sum_01, scale)
+    }
+
+    pub fn eval_at(&self, name: &str, r: &[Ext5]) -> Ext5 {
+        let &(_, l, _) = self.offsets.get(name).expect("unknown GMask61Ext5 spec");
+        assert_eq!(r.len(), l);
+        let mut total = self.ef.zero();
+        for (j, &rj) in r.iter().enumerate() {
+            let c = self.poly_slice(name, j);
+            total = self.ef.add(total, eval_poly_ext5(&self.ef, c, rj));
+        }
+        total
+    }
+
+    pub fn round_poly(&self, name: &str, i: usize, r_prefix: &[Ext5]) -> Vec<Ext5> {
+        let &(_, l, deg) = self.offsets.get(name).expect("unknown GMask61Ext5 spec");
+        assert!(i < l && r_prefix.len() == i);
+        let ef = &self.ef;
+        let a_scale = ef.fp.pow(2, (l - 1 - i) as u64);
+
+        let mut prefix_sum = ef.zero();
+        for (j, &rj) in r_prefix.iter().enumerate() {
+            prefix_sum = ef.add(prefix_sum, eval_poly_ext5(ef, self.poly_slice(name, j), rj));
+        }
+        let ci = self.poly_slice(name, i);
+        let mut k0 = ef.scale(ef.add(prefix_sum, ci[0]), a_scale);
+
+        if i + 1 < l {
+            let b_scale = ef.fp.pow(2, (l - 2 - i) as u64);
+            let mut rem_01 = ef.zero();
+            for j in (i + 1)..l {
+                let cj = self.poly_slice(name, j);
+                let mut gj1 = ef.zero();
+                for &ck in cj {
+                    gj1 = ef.add(gj1, ck);
+                }
+                rem_01 = ef.add(rem_01, ef.add(cj[0], gj1));
+            }
+            k0 = ef.add(k0, ef.scale(rem_01, b_scale));
+        }
+
+        let mut out = Vec::with_capacity(deg + 1);
+        out.push(k0);
+        for &ck in &ci[1..] {
+            out.push(ef.scale(ck, a_scale));
+        }
+        out
+    }
+
+    pub fn blind_round_poly(
+        &self,
+        name: &str,
+        i: usize,
+        r_prefix: &[Ext5],
+        rho: Ext5,
+        unmasked: &[Ext5],
+    ) -> Vec<Ext5> {
+        let gp = self.round_poly(name, i, r_prefix);
+        assert_eq!(unmasked.len(), gp.len());
+        unmasked
+            .iter()
+            .zip(gp.iter())
+            .map(|(&s, &g)| self.ef.add(s, self.ef.mul(rho, g)))
+            .collect()
+    }
+
+    /// HVZK-safe (`TVD == 0`) external sumcheck weld over `Ext5`: emits 5 basefield claims for `G == claimed_g_sum`
+    /// and 5 welded basefield claims for `f_wit(r) + rho * g(r) == terminal_masked` so neither `f(r)` nor `g(r)`
+    /// is ever revealed in the clear!
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_hvzk_terminal_weld_for_spec(
+        ef: &Ext5Field,
+        specs: &[GMaskSpec61],
+        spec_name: &str,
+        wit_slot: usize,
+        gm_base_slot: usize,
+        n_slot: usize,
+        claimed_g_sum: Ext5,
+        rho: Ext5,
+        r_challenges: &[Ext5],
+        terminal_masked: Ext5,
+        v_families: &mut Vec<Vec<u64>>,
+        claims: &mut Vec<SlotLinearClaim>,
+    ) {
+        let mut ext_off = 0usize;
+        let mut target: Option<(usize, usize, usize)> = None;
+        for sp in specs {
+            if sp.name == spec_name {
+                target = Some((ext_off, sp.num_rounds, sp.deg));
+                break;
+            }
+            ext_off += sp.num_rounds * (sp.deg + 1);
+        }
+        let (off, l, deg) = target.expect("spec_name not found in GMaskSpec61 list");
+        assert_eq!(r_challenges.len(), l);
+
+        let n_u = l * (deg + 1);
+        let scale_g = ef.fp.pow(2, (l - 1) as u64);
+        let two_scale_g = ef.fp.mul(2, scale_g);
+        let mut w_sum = vec![ef.zero(); n_u];
+        for j in 0..l {
+            w_sum[j * (deg + 1)] = [two_scale_g, 0, 0, 0, 0];
+            for k in 1..=deg {
+                w_sum[j * (deg + 1) + k] = [scale_g, 0, 0, 0, 0];
+            }
+        }
+        emit_ext5_linear_form_as_slot_claims(
+            ef,
+            gm_base_slot,
+            n_slot,
+            off,
+            &w_sum,
+            claimed_g_sum,
+            v_families,
+            claims,
+        );
+
+        let mut rho_w_at = vec![ef.zero(); n_u];
+        for (j, &rj) in r_challenges.iter().enumerate() {
+            let mut r_pw = rho;
+            for k in 0..=deg {
+                rho_w_at[j * (deg + 1) + k] = r_pw;
+                r_pw = ef.mul(r_pw, rj);
+            }
+        }
+        let prev_len = claims.len();
+        emit_ext5_linear_form_as_slot_claims(
+            ef,
+            gm_base_slot,
+            n_slot,
+            off,
+            &rho_w_at,
+            terminal_masked,
+            v_families,
+            claims,
+        );
+        let eq_r = ef.build_eq_le(r_challenges);
+        assert_eq!(eq_r.len(), n_slot);
+        for coord in 0..5 {
+            let vf_c: Vec<u64> = eq_r.iter().map(|e| e[coord]).collect();
+            let vf_idx = v_families.len();
+            v_families.push(vf_c);
+            claims[prev_len + coord]
+                .terms
+                .push((vf_idx, vec![(wit_slot, 1u64)]));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ext5_linear_form_as_slot_claims(
+    ef: &Ext5Field,
+    base_slot: usize,
+    n_slot: usize,
+    ext_off: usize,
+    weights: &[Ext5],
+    rhs: Ext5,
+    v_families: &mut Vec<Vec<u64>>,
+    claims: &mut Vec<SlotLinearClaim>,
+) {
+    let e_basis: [Ext5; 5] = [
+        [1, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0],
+        [0, 0, 1, 0, 0],
+        [0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 1],
+    ];
+    for (out_coord, &rhs_coord) in rhs.iter().enumerate() {
+        let mut per_slot: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        for (u, &wu) in weights.iter().enumerate() {
+            for (limb, eb) in e_basis.iter().enumerate() {
+                let coef = ef.mul(wu, *eb)[out_coord];
+                if coef == 0 {
+                    continue;
+                }
+                let fp_idx = 5 * (ext_off + u) + limb;
+                let slot = base_slot + (fp_idx / n_slot);
+                let pos = fp_idx % n_slot;
+                let vec = per_slot.entry(slot).or_insert_with(|| vec![0u64; n_slot]);
+                vec[pos] = ef.fp.add(vec[pos], coef);
+            }
+        }
+        let mut terms = Vec::with_capacity(per_slot.len());
+        for (slot, vf) in per_slot {
+            let vf_idx = v_families.len();
+            v_families.push(vf);
+            terms.push((vf_idx, vec![(slot, 1u64)]));
+        }
+        claims.push(SlotLinearClaim {
+            terms,
+            rhs: rhs_coord,
+        });
+    }
+}
+
+pub fn verify_gmask61_ext5_rounds(
+    ef: &Ext5Field,
+    tr: &mut PcsTranscript512,
+    unmasked_sum: Ext5,
+    g_sum: Ext5,
+    rounds: &[Vec<Ext5>],
+    deg: usize,
+    chal_base_tag: u64,
+) -> Result<(Ext5, Vec<Ext5>, Ext5), String> {
+    if rounds.is_empty() || rounds.iter().any(|p| p.len() != deg + 1) {
+        return Err("GMask61Ext5 sumcheck round polynomial shape mismatch".into());
+    }
+    tr.absorb_ext5(&g_sum);
+    let mut rho = tr.squeeze_ext5(ef, chal_base_tag);
+    if rho == [0; 5] {
+        rho = [1, 0, 0, 0, 0];
+    }
+    let mut running = ef.add(unmasked_sum, ef.mul(rho, g_sum));
+    let mut rs = Vec::with_capacity(rounds.len());
+
+    for (i, poly) in rounds.iter().enumerate() {
+        let s0 = poly[0];
+        let mut s1 = ef.zero();
+        for &ck in poly {
+            s1 = ef.add(s1, ck);
+        }
+        if ef.add(s0, s1) != running {
+            return Err(format!(
+                "GMask61Ext5 sumcheck round {i} failed s_tilde(0)+s_tilde(1) == claim"
+            ));
+        }
+        for ck in poly {
+            tr.absorb_ext5(ck);
+        }
+        let r_i = tr.squeeze_ext5(ef, chal_base_tag + 1 + i as u64);
+        rs.push(r_i);
+        running = eval_poly_ext5(ef, poly, r_i);
+    }
+    Ok((rho, rs, running))
+}
+
+fn build_whir_k_schedule_ext5(k_max: usize, w0: usize, k0: usize) -> (Vec<usize>, usize) {
+    let mut k_schedule = vec![k0];
+    let mut used_k = k0;
+    let mut w_cur = w0 >> k0;
+    while (w_cur > 256 || (k_schedule.len() == 1 && w_cur > 128)) && used_k + 2 <= k_max {
+        let kr = if w_cur >= 1024 && used_k + 3 <= k_max {
+            3usize
+        } else {
+            2usize
+        };
+        k_schedule.push(kr);
+        used_k += kr;
+        w_cur >>= kr;
+    }
+    if w_cur > 256 && used_k < k_max {
+        k_schedule.push(1);
+        w_cur >>= 1;
+    }
+    (k_schedule, w_cur)
+}
+
+/// Public WHIR commitment & folding schedule shape for Quintic `WhirPcs61Ext5` (`Digest400` + `Ext5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhirShape61Ext5 {
+    pub p: u64,
+    pub mr: usize,
+    pub mc: usize,
+    pub rd: usize,
+    pub usable_rows: usize,
+    pub c: usize,
+    pub w0: usize,
+    pub hide: usize,
+    pub r_total: usize,
+    pub blow: usize,
+    pub n0: usize,
+    pub t_queries: usize,
+    pub k_schedule: Vec<usize>,
+    pub w_final: usize,
+    pub level0: CosetLevel61,
+}
+
+impl WhirShape61Ext5 {
+    pub fn for_len(
+        fp: &FastPrime61,
+        num_elems: usize,
+        min_mc: usize,
+        t_queries: usize,
+        blow: usize,
+    ) -> Self {
+        let min_mc = min_mc.max(9);
+        let hide_floor = t_queries.saturating_mul(16).next_power_of_two();
+        let max_c_cap = (num_elems.max(1 << min_mc) / 6)
+            .next_power_of_two()
+            .max(1usize << min_mc)
+            .max(hide_floor);
+        let max_mc = (max_c_cap.trailing_zeros() as usize).clamp(min_mc, 20);
+        let enforce_266 = t_queries >= WHIR_EXT5_T_QUERIES_266 && blow >= WHIR_EXT5_BLOWUP;
+        let mut best: Option<(usize, usize, usize)> = None;
+        let mut fallback_best: Option<(usize, usize, usize)> = None;
+        for mc in min_mc..=max_mc {
+            let c = 1usize << mc;
+            let needed_data_rows = num_elems.max(1).div_ceil(c);
+            let min_rd = (needed_data_rows + WHIR_NUM_ZK_DATA_ROWS)
+                .max(8)
+                .next_power_of_two();
+            let mr = min_rd.trailing_zeros() as usize;
+            if mr + mc > 31 {
+                continue;
+            }
+            let cand = Self::from_mr_mc(fp, mr, mc, t_queries, blow);
+            if cand.hide < cand.t_queries * (1usize << cand.k_schedule[0]) {
+                continue;
+            }
+            let est_bytes = cand.estimated_proof_bytes();
+            if fallback_best.is_none_or(|b| est_bytes < b.0) {
+                fallback_best = Some((est_bytes, mr, mc));
+            }
+            if enforce_266 && cand.soundness_bits().0 < 266.0 {
+                continue;
+            }
+            if best.is_none_or(|b| est_bytes < b.0) {
+                best = Some((est_bytes, mr, mc));
+            }
+        }
+        let (_, mr, mc) = best.or(fallback_best).expect("valid WhirShape61Ext5");
+        Self::from_mr_mc(fp, mr, mc, t_queries, blow)
+    }
+
+    pub fn from_mr_mc(
+        fp: &FastPrime61,
+        mr: usize,
+        mc: usize,
+        t_queries: usize,
+        blow: usize,
+    ) -> Self {
+        assert!(mr >= 3 && mc >= 8 && blow.is_power_of_two() && blow >= 4);
+        let rd = 1usize << mr;
+        let usable_rows = rd - WHIR_NUM_ZK_DATA_ROWS;
+        let c = 1usize << mc;
+        let w0 = 2 * c;
+        let hide = c;
+        let r_total = rd + WHIR_EXTRA_EXT5_MASK_ROWS;
+        let n0 = blow * w0;
+        let level0 = CosetLevel61::initial(fp, n0);
+
+        let k_max = level0.k_sub as usize;
+        let k0 = if r_total >= 45 && w0 >= 2048 && k_max >= 4 {
+            0usize
+        } else {
+            1usize
+        };
+        let (k_schedule, w_final) = build_whir_k_schedule_ext5(k_max, w0, k0);
+        let n_leaves_0 = n0 >> k_schedule[0];
+        let eff_t = t_queries.min(n_leaves_0);
+
+        WhirShape61Ext5 {
+            p: fp.p,
+            mr,
+            mc,
+            rd,
+            usable_rows,
+            c,
+            w0,
+            hide,
+            r_total,
+            blow,
+            n0,
+            t_queries: eff_t,
+            k_schedule,
+            w_final,
+            level0,
+        }
+    }
+
+    pub fn estimated_proof_bytes(&self) -> usize {
+        let k0 = self.k_schedule[0];
+        let leaves0 = self.n0 >> k0;
+        let lg0 = bitlen_usize(leaves0.saturating_sub(1));
+        let s0_cols = (self.t_queries * (1usize << k0) * self.r_total * 61).div_ceil(8);
+        let s0_mp =
+            32 + self.t_queries * 32 + self.t_queries * lg0.saturating_sub(6) * DIGEST400_LEN;
+        let mut folds = 0usize;
+        let mut l_cur = leaves0;
+        for &kr in &self.k_schedule[1..] {
+            l_cur >>= kr;
+            let lg = bitlen_usize(l_cur.saturating_sub(1));
+            let tq = self.t_queries.min(l_cur);
+            folds += 82
+                + (tq * (1usize << kr) * 305).div_ceil(8)
+                + tq * lg.saturating_sub(5) * DIGEST400_LEN;
+        }
+        s0_cols + s0_mp + folds + self.w_final * 40 + (self.mr + self.mc * 2) * 120
+    }
+
+    /// Exact provable soundness bits `(rbr_whir_bits, qrom_whir_bits, alg_ext5_bits)` over Quintic `Ext5` + `Digest400`:
+    /// - Optimizes integer Johnson list-decoding parameter `m >= 4` in `[DKT26]` Thm 5.12 (`a = sqrt(rho) * (1 + 1/(2m+1))`);
+    /// - Bounds per-round sumcheck / OOD / RLC error over `Ext5` (`|Ext5| = p^5 > 2^{304.99}`);
+    /// - Bounds `[CDHZ25]` QROM soundness by `min(rbr_whir_bits / 2, 400 / 3)` (`>= 133.1 > 128` bits!).
+    pub fn soundness_bits(&self) -> (f64, f64, f64) {
+        let rho = 1.0 / (self.blow as f64);
+        let log_ext5 = 5.0 * (self.p as f64).log2();
+        let max_aff = (1usize << (*self.k_schedule.iter().max().unwrap_or(&3))) as f64;
+
+        let mut best_jbr = 0.0f64;
+        let mut best_alg = 0.0f64;
+        for m_int in 4..=48 {
+            let m = m_int as f64;
+            let eta_jbr = rho.sqrt() / (2.0 * m + 1.0);
+            let agree_jbr = rho.sqrt() + eta_jbr;
+            let q_bits = -(self.t_queries as f64) * agree_jbr.log2();
+            let e0 = max_aff * 8.0 * (self.n0 as f64) * (m + 0.5).powi(3) / (3.0 * rho);
+            let alg_bits = log_ext5 - e0.log2();
+            let cur = q_bits.min(alg_bits);
+            if cur > best_jbr {
+                best_jbr = cur;
+                best_alg = alg_bits;
+            }
+        }
+
+        let sc_rlc_rbr = log_ext5 - ((self.w0.max(self.r_total) * 4) as f64).log2();
+        let rbr_whir_bits = best_jbr.min(sc_rlc_rbr);
+        let merkle_qrom_bits = (DIGEST400_LEN as f64 * 8.0) / 3.0; // 133.333 bits
+        let qrom_whir_bits = (rbr_whir_bits * 0.5).min(merkle_qrom_bits);
+        (rbr_whir_bits, qrom_whir_bits, best_alg.min(sc_rlc_rbr))
+    }
+
+    fn root_shape_tag(&self) -> [u8; 24] {
+        let mut b = [0u8; 24];
+        b[0..8].copy_from_slice(&self.p.to_le_bytes());
+        b[8] = self.mr as u8;
+        b[9] = self.mc as u8;
+        b[10..12].copy_from_slice(&(self.t_queries as u16).to_le_bytes());
+        b[12] = self.blow as u8;
+        b[13] = self.k_schedule.len() as u8;
+        for (i, &k) in self.k_schedule.iter().take(10).enumerate() {
+            b[14 + i] = k as u8;
+        }
+        b
+    }
+}
+
+#[inline]
+fn hash_whir_ext5_s0_fiber(
+    tree_nonce: &[u8; 32],
+    f_idx: usize,
+    salt: &[u8; 32],
+    fiber_cols: &[u64],
+) -> Digest400 {
+    let mut h = Sha512::new();
+    h.update(b"DARKVFHE_WHIR61_EXT5_S0_LEAF_V3|");
+    h.update(tree_nonce);
+    h.update((f_idx as u32).to_le_bytes());
+    h.update(salt);
+    let mut raw = Vec::with_capacity(fiber_cols.len() * 8);
+    for &v in fiber_cols {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    h.update(&raw);
+    finalize_sha512_400(h)
+}
+
+#[inline]
+fn hash_whir_ext5_fold_fiber(
+    tree_nonce: &[u8; 32],
+    round: usize,
+    f_idx: usize,
+    fiber_vals: &[Ext5],
+) -> Digest400 {
+    let mut h = Sha512::new();
+    h.update(b"DARKVFHE_WHIR61_EXT5_FOLD_LEAF_V3|");
+    h.update(tree_nonce);
+    h.update((round as u8).to_le_bytes());
+    h.update((f_idx as u32).to_le_bytes());
+    for e in fiber_vals {
+        for &limb in e {
+            h.update(limb.to_le_bytes());
+        }
+    }
+    finalize_sha512_400(h)
+}
+
+#[inline]
+fn hash_whir_ext5_node(
+    tree_nonce: &[u8; 32],
+    round: usize,
+    level: usize,
+    parent_idx: usize,
+    left: &Digest400,
+    right: &Digest400,
+) -> Digest400 {
+    let mut h = Sha512::new();
+    h.update(b"DARKVFHE_WHIR61_EXT5_NODE_V3|");
+    h.update(tree_nonce);
+    h.update((round as u8).to_le_bytes());
+    h.update((level as u8).to_le_bytes());
+    h.update((parent_idx as u32).to_le_bytes());
+    h.update(left);
+    h.update(right);
+    finalize_sha512_400(h)
+}
+
+#[inline]
+fn hash_whir_ext5_pad(tree_nonce: &[u8; 32], round: usize, j: usize) -> Digest400 {
+    let mut h = Sha512::new();
+    h.update(b"DARKVFHE_WHIR61_EXT5_PAD_V3|");
+    h.update(tree_nonce);
+    h.update((round as u8).to_le_bytes());
+    h.update((j as u32).to_le_bytes());
+    finalize_sha512_400(h)
+}
+
+#[inline]
+fn hash_whir_ext5_root(tree_nonce: &[u8; 32], round: usize, top: &Digest400) -> Digest400 {
+    let mut h = Sha512::new();
+    h.update(b"DARKVFHE_WHIR61_EXT5_ROOT_V3|");
+    h.update(tree_nonce);
+    h.update((round as u8).to_le_bytes());
+    h.update(top);
+    finalize_sha512_400(h)
+}
+
+fn build_whir_tree_ext5(
+    tree_nonce: &[u8; 32],
+    round: usize,
+    mut leaves: Vec<Digest400>,
+) -> (Vec<Vec<Digest400>>, Digest400) {
+    let levels = bitlen_usize(leaves.len().saturating_sub(1)).max(1);
+    let full = 1usize << levels;
+    for j in leaves.len()..full {
+        leaves.push(hash_whir_ext5_pad(tree_nonce, round, j));
+    }
+    let mut tree = vec![leaves];
+    let mut lvl = 0usize;
+    while tree.last().unwrap().len() > 1 {
+        let prev = tree.last().unwrap();
+        let next: Vec<Digest400> = if prev.len() >= 512 {
+            prev.par_chunks(2)
+                .enumerate()
+                .map(|(p_idx, c)| hash_whir_ext5_node(tree_nonce, round, lvl, p_idx, &c[0], &c[1]))
+                .collect()
+        } else {
+            prev.chunks(2)
+                .enumerate()
+                .map(|(p_idx, c)| hash_whir_ext5_node(tree_nonce, round, lvl, p_idx, &c[0], &c[1]))
+                .collect()
+        };
+        tree.push(next);
+        lvl += 1;
+    }
+    let top = tree.last().unwrap()[0];
+    let root = hash_whir_ext5_root(tree_nonce, round, &top);
+    (tree, root)
+}
+
+fn extract_siblings_ext5(tree: &[Vec<Digest400>], indices: &[usize]) -> Vec<Digest400> {
+    let levels = tree.len() - 1;
+    multiproof_needed(indices, levels)
+        .into_iter()
+        .map(|(l, x)| tree[l][x ^ 1])
+        .collect()
+}
+
+fn verify_whir_tree_multiproof_ext5(
+    expected_root: &Digest400,
+    tree_nonce: &[u8; 32],
+    round: usize,
+    num_leaves: usize,
+    indices: &[usize],
+    leaf_hashes: &[Digest400],
+    siblings: &[Digest400],
+) -> Result<(), String> {
+    if indices.is_empty() || indices.len() != leaf_hashes.len() {
+        return Err("WHIR Ext5 Merkle multiproof count mismatch".into());
+    }
+    let mut seen = BTreeSet::new();
+    for &idx in indices {
+        if idx >= num_leaves || !seen.insert(idx) {
+            return Err("WHIR Ext5 Merkle multiproof invalid or duplicate fiber index".into());
+        }
+    }
+    let levels = bitlen_usize(num_leaves.saturating_sub(1)).max(1);
+    let needed = multiproof_needed(indices, levels);
+    if siblings.len() != needed.len() {
+        return Err("WHIR Ext5 Merkle multiproof sibling count mismatch".into());
+    }
+    let mut known: BTreeMap<usize, Digest400> = indices
+        .iter()
+        .copied()
+        .zip(leaf_hashes.iter().copied())
+        .collect();
+    let mut sib_it = siblings.iter();
+    for lvl in 0..levels {
+        let mut next = BTreeMap::new();
+        for (&x, hx) in &known {
+            if (x & 1) == 1 && known.contains_key(&(x ^ 1)) {
+                continue;
+            }
+            let sb = match known.get(&(x ^ 1)) {
+                Some(h) => h,
+                None => sib_it
+                    .next()
+                    .ok_or_else(|| "WHIR Ext5 multiproof sibling underflow".to_string())?,
+            };
+            let p_idx = x >> 1;
+            let parent = if (x & 1) == 0 {
+                hash_whir_ext5_node(tree_nonce, round, lvl, p_idx, hx, sb)
+            } else {
+                hash_whir_ext5_node(tree_nonce, round, lvl, p_idx, sb, hx)
+            };
+            next.insert(p_idx, parent);
+        }
+        known = next;
+    }
+    if sib_it.next().is_some() || known.len() != 1 {
+        return Err("WHIR Ext5 multiproof trailing siblings".into());
+    }
+    let top = known.values().next().unwrap();
+    let got_root = hash_whir_ext5_root(tree_nonce, round, top);
+    if &got_root != expected_root {
+        return Err("WHIR Ext5 Merkle multiproof root mismatch (tampered fiber or path)".into());
+    }
+    Ok(())
+}
+
+/// Prover-side committed Quintic `WhirCommittedPcs61Ext5` state (`Digest400` + `256`-bit `tree_nonce` & salts).
+#[derive(Clone)]
+pub struct WhirCommittedPcs61Ext5 {
+    pub ef: Ext5Field,
+    pub shape: WhirShape61Ext5,
+    pub ext: Vec<u64>,
+    internal_gmask: GMask61Ext5,
+    pub s0_tree_nonce: [u8; 32],
+    pub fiber_salts: Vec<[u8; 32]>,
+    pub tree0: Vec<Vec<Digest400>>,
+    pub root: Digest400,
+    cw0: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhirMatrixHeader61Ext5 {
+    pub gmask_sum: Ext5,
+    pub sumcheck_rounds: Vec<[Ext5; 3]>,
+    pub m_eval: Ext5,
+    pub z_gm_masks: [Ext5; 2],
+    pub coeff_sumcheck_rounds: Vec<[Ext5; 3]>,
+    pub u_eval_at_zeta: Ext5,
+    pub p_gmask_hat_at_zeta: Ext5,
+    pub u_prox_at_zeta: Ext5,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhirFoldRoundProof61Ext5 {
+    pub ood_eval_prev: Ext5,
+    pub tree_nonce: [u8; 32],
+    pub root: Digest400,
+    pub opened_fibers: Vec<Ext5>,
+    pub siblings: Vec<Digest400>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhirOpeningProof61Ext5 {
+    pub header: WhirMatrixHeader61Ext5,
+    pub s0_tree_nonce: [u8; 32],
+    pub s0_fiber_vals: Vec<u64>,
+    pub s0_salts: Vec<[u8; 32]>,
+    pub s0_siblings: Vec<Digest400>,
+    pub fold_rounds: Vec<WhirFoldRoundProof61Ext5>,
+    pub final_ood_eval: Ext5,
+    pub final_poly: Vec<Ext5>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhirOpeningBundle61Ext5 {
+    pub proof: WhirOpeningProof61Ext5,
+    pub lockstep_scs: Vec<Vec<[Ext5; 3]>>,
+}
+
+impl WhirMatrixHeader61Ext5 {
+    pub fn to_bytes(&self, p: u64, out: &mut Vec<u8>) {
+        out.push(self.sumcheck_rounds.len() as u8);
+        out.push(self.coeff_sumcheck_rounds.len() as u8);
+        let mut ext_list = Vec::with_capacity(
+            1 + self.sumcheck_rounds.len() * 3 + 3 + self.coeff_sumcheck_rounds.len() * 3 + 3,
+        );
+        ext_list.push(self.gmask_sum);
+        for r in &self.sumcheck_rounds {
+            ext_list.extend_from_slice(r);
+        }
+        ext_list.push(self.m_eval);
+        ext_list.push(self.z_gm_masks[0]);
+        ext_list.push(self.z_gm_masks[1]);
+        for r in &self.coeff_sumcheck_rounds {
+            ext_list.extend_from_slice(r);
+        }
+        ext_list.push(self.u_eval_at_zeta);
+        ext_list.push(self.p_gmask_hat_at_zeta);
+        ext_list.push(self.u_prox_at_zeta);
+        pack_ext5_slice(p, &ext_list, out);
+    }
+
+    pub fn from_bytes(cur: &mut ByteReader<'_>, p: u64) -> Result<Self, String> {
+        let n_sc = cur.read_u8()? as usize;
+        let n_csc = cur.read_u8()? as usize;
+        if n_sc == 0 || n_sc > 32 || n_csc == 0 || n_csc > 32 {
+            return Err("invalid WhirMatrixHeader61Ext5 round counts".into());
+        }
+        let expected_ext = 1 + n_sc * 3 + 3 + n_csc * 3 + 3;
+        let ext_vec = unpack_ext5_slice(cur, expected_ext, p)?;
+        if ext_vec.len() != expected_ext {
+            return Err("WhirMatrixHeader61Ext5 unpacked Ext5 count mismatch".into());
+        }
+        let mut idx = 0usize;
+        let gmask_sum = ext_vec[idx];
+        idx += 1;
+        let mut sumcheck_rounds = Vec::with_capacity(n_sc);
+        for _ in 0..n_sc {
+            sumcheck_rounds.push([ext_vec[idx], ext_vec[idx + 1], ext_vec[idx + 2]]);
+            idx += 3;
+        }
+        let m_eval = ext_vec[idx];
+        let z_gm_masks = [ext_vec[idx + 1], ext_vec[idx + 2]];
+        idx += 3;
+        let mut coeff_sumcheck_rounds = Vec::with_capacity(n_csc);
+        for _ in 0..n_csc {
+            coeff_sumcheck_rounds.push([ext_vec[idx], ext_vec[idx + 1], ext_vec[idx + 2]]);
+            idx += 3;
+        }
+        let u_eval_at_zeta = ext_vec[idx];
+        let p_gmask_hat_at_zeta = ext_vec[idx + 1];
+        let u_prox_at_zeta = ext_vec[idx + 2];
+        Ok(WhirMatrixHeader61Ext5 {
+            gmask_sum,
+            sumcheck_rounds,
+            m_eval,
+            z_gm_masks,
+            coeff_sumcheck_rounds,
+            u_eval_at_zeta,
+            p_gmask_hat_at_zeta,
+            u_prox_at_zeta,
+        })
+    }
+}
+
+impl WhirOpeningProof61Ext5 {
+    pub fn to_bytes(&self, p: u64, out: &mut Vec<u8>) {
+        self.header.to_bytes(p, out);
+        out.extend_from_slice(&self.s0_tree_nonce);
+        pack_u64_bits_le(&self.s0_fiber_vals, 61, out);
+        out.extend_from_slice(&(self.s0_salts.len() as u32).to_le_bytes());
+        for s in &self.s0_salts {
+            out.extend_from_slice(s);
+        }
+        out.extend_from_slice(&(self.s0_siblings.len() as u32).to_le_bytes());
+        for s in &self.s0_siblings {
+            out.extend_from_slice(s);
+        }
+        out.push(self.fold_rounds.len() as u8);
+        for fr in &self.fold_rounds {
+            pack_ext5_slice(p, &[fr.ood_eval_prev], out);
+            out.extend_from_slice(&fr.tree_nonce);
+            out.extend_from_slice(&fr.root);
+            pack_ext5_slice(p, &fr.opened_fibers, out);
+            out.extend_from_slice(&(fr.siblings.len() as u32).to_le_bytes());
+            for s in &fr.siblings {
+                out.extend_from_slice(s);
+            }
+        }
+        pack_ext5_slice(p, &[self.final_ood_eval], out);
+        pack_ext5_slice(p, &self.final_poly, out);
+    }
+
+    pub fn from_bytes(cur: &mut ByteReader<'_>, p: u64) -> Result<Self, String> {
+        let header = WhirMatrixHeader61Ext5::from_bytes(cur, p)?;
+        let s0_tree_nonce = cur.read_hash()?;
+        let s0_fiber_vals = unpack_u64_bits_le(cur, 61, 1 << 23, p)?;
+        let n_salts = cur.read_u32()? as usize;
+        if n_salts > 4096 {
+            return Err("s0_salts count overflow".into());
+        }
+        let mut s0_salts = Vec::with_capacity(n_salts);
+        for _ in 0..n_salts {
+            s0_salts.push(cur.read_hash()?);
+        }
+        let n_sibs = cur.read_u32()? as usize;
+        if n_sibs > 65536 {
+            return Err("s0_siblings count overflow".into());
+        }
+        let mut s0_siblings = Vec::with_capacity(n_sibs);
+        for _ in 0..n_sibs {
+            s0_siblings.push(cur.read_digest400()?);
+        }
+        let n_fr = cur.read_u8()? as usize;
+        if n_fr > 16 {
+            return Err("excessive WHIR Ext5 fold round count".into());
+        }
+        let mut fold_rounds = Vec::with_capacity(n_fr);
+        for _ in 0..n_fr {
+            let ood_v = unpack_ext5_slice(cur, 1, p)?;
+            if ood_v.len() != 1 {
+                return Err("missing Ext5 ood_eval_prev".into());
+            }
+            let tree_nonce = cur.read_hash()?;
+            let root = cur.read_digest400()?;
+            let opened_fibers = unpack_ext5_slice(cur, 1 << 16, p)?;
+            let f_sibs = cur.read_u32()? as usize;
+            if f_sibs > (1 << 16) {
+                return Err("WHIR Ext5 fold round sibling overflow".into());
+            }
+            let mut siblings = Vec::with_capacity(f_sibs);
+            for _ in 0..f_sibs {
+                siblings.push(cur.read_digest400()?);
+            }
+            fold_rounds.push(WhirFoldRoundProof61Ext5 {
+                ood_eval_prev: ood_v[0],
+                tree_nonce,
+                root,
+                opened_fibers,
+                siblings,
+            });
+        }
+        let fin_ood = unpack_ext5_slice(cur, 1, p)?;
+        if fin_ood.len() != 1 {
+            return Err("missing Ext5 final_ood_eval".into());
+        }
+        let final_poly = unpack_ext5_slice(cur, 8192, p)?;
+        Ok(WhirOpeningProof61Ext5 {
+            header,
+            s0_tree_nonce,
+            s0_fiber_vals,
+            s0_salts,
+            s0_siblings,
+            fold_rounds,
+            final_ood_eval: fin_ood[0],
+            final_poly,
+        })
+    }
+}
+
+impl WhirOpeningBundle61Ext5 {
+    pub fn to_bytes(&self, p: u64, out: &mut Vec<u8>) {
+        self.proof.to_bytes(p, out);
+        out.push(self.lockstep_scs.len() as u8);
+        let mut ext_list = Vec::new();
+        for rd in &self.lockstep_scs {
+            out.push(rd.len() as u8);
+            for poly in rd {
+                ext_list.extend_from_slice(poly);
+            }
+        }
+        pack_ext5_slice(p, &ext_list, out);
+    }
+
+    pub fn from_bytes(cur: &mut ByteReader<'_>, p: u64) -> Result<Self, String> {
+        let proof = WhirOpeningProof61Ext5::from_bytes(cur, p)?;
+        let n_r = cur.read_u8()? as usize;
+        if n_r == 0 || n_r > 16 {
+            return Err("invalid Ext5 lockstep_scs round count".into());
+        }
+        let mut lens = Vec::with_capacity(n_r);
+        let mut tot_triples = 0usize;
+        for _ in 0..n_r {
+            let l = cur.read_u8()? as usize;
+            if l > 8 {
+                return Err("invalid Ext5 lockstep_scs inner len".into());
+            }
+            lens.push(l);
+            tot_triples += l;
+        }
+        let ext_vec = unpack_ext5_slice(cur, tot_triples * 3, p)?;
+        if ext_vec.len() != tot_triples * 3 {
+            return Err("Ext5 lockstep_scs unpacked count mismatch".into());
+        }
+        let mut idx = 0usize;
+        let mut lockstep_scs = Vec::with_capacity(n_r);
+        for l in lens {
+            let mut v = Vec::with_capacity(l);
+            for _ in 0..l {
+                v.push([ext_vec[idx], ext_vec[idx + 1], ext_vec[idx + 2]]);
+                idx += 3;
+            }
+            lockstep_scs.push(v);
+        }
+        Ok(WhirOpeningBundle61Ext5 {
+            proof,
+            lockstep_scs,
+        })
+    }
+}
+
+impl WhirCommittedPcs61Ext5 {
+    pub fn commit(fp: FastPrime61, data: &[u64], min_mc: usize) -> Self {
+        Self::commit_with_rng(
+            fp,
+            data,
+            min_mc,
+            WHIR_EXT5_T_QUERIES_266,
+            WHIR_EXT5_BLOWUP,
+            PcsRng::from_os(),
+        )
+    }
+
+    pub fn commit_with_rng(
+        fp: FastPrime61,
+        data: &[u64],
+        min_mc: usize,
+        t_queries: usize,
+        blow: usize,
+        rng: PcsRng,
+    ) -> Self {
+        let shape = WhirShape61Ext5::for_len(&fp, data.len(), min_mc, t_queries, blow);
+        Self::commit_with_shape(fp, shape, data, rng)
+    }
+
+    pub fn commit_with_shape(
+        fp: FastPrime61,
+        shape: WhirShape61Ext5,
+        data: &[u64],
+        mut rng: PcsRng,
+    ) -> Self {
+        assert_eq!(fp.p, shape.p);
+        assert!(
+            data.len() <= shape.usable_rows * shape.c,
+            "data len {} exceeds usable_rows*C = {}",
+            data.len(),
+            shape.usable_rows * shape.c
+        );
+        let ef = Ext5Field::new(fp);
+        let (c, w0, rd, r_total, usable) = (
+            shape.c,
+            shape.w0,
+            shape.rd,
+            shape.r_total,
+            shape.usable_rows,
+        );
+
+        let m_bits = shape.mc + shape.mr;
+        let internal_gmask =
+            GMask61Ext5::sample(ef, vec![GMaskSpec61::new("pcs_sc", m_bits, 2)], &mut rng);
+        let n_gm_ext = internal_gmask.coeffs.len();
+        assert!(n_gm_ext < c, "internal GMask61Ext5 fits inside C");
+
+        let root_seed = rng.next_block();
+        let s0_tree_nonce = rng.next_block();
+
+        let mut ext = vec![0u64; r_total * w0];
+        ext[..usable * w0]
+            .par_chunks_mut(w0)
+            .enumerate()
+            .for_each(|(r, row_dst)| {
+                let start = r * c;
+                if start < data.len() {
+                    let end = (start + c).min(data.len());
+                    for (i, &val) in data[start..end].iter().enumerate() {
+                        row_dst[i] = if val >= fp.p { val % fp.p } else { val };
+                    }
+                }
+                fill_whir_mask_slice_61(&fp, &root_seed, r as u64, &mut row_dst[c..w0]);
+            });
+
+        ext[usable * w0..r_total * w0]
+            .par_chunks_mut(w0)
+            .enumerate()
+            .for_each(|(idx, row_dst)| {
+                let r = usable + idx;
+                if r < rd {
+                    fill_whir_mask_slice_61(&fp, &root_seed, (1u64 << 32) + r as u64, row_dst);
+                } else if r < rd + 5 {
+                    let limb = r - rd;
+                    fill_whir_mask_slice_61(
+                        &fp,
+                        &root_seed,
+                        (2u64 << 32) + limb as u64,
+                        &mut row_dst[n_gm_ext..w0],
+                    );
+                    for (u, coeff) in internal_gmask.coeffs.iter().enumerate() {
+                        row_dst[u] = coeff[limb];
+                    }
+                } else {
+                    fill_whir_mask_slice_61(&fp, &root_seed, (3u64 << 32) + r as u64, row_dst);
+                }
+            });
+
+        let k0 = shape.k_schedule[0];
+        let n_leaves_0 = shape.n0 >> k0;
+        let mut salt_mid = Sha512::new();
+        salt_mid.update(b"WHIR61_EXT5_FIBER_SALT_V3|");
+        salt_mid.update(root_seed);
+        salt_mid.update(s0_tree_nonce);
+        let mut fiber_salts = vec![[0u8; 32]; n_leaves_0];
+        fiber_salts
+            .par_chunks_mut(2)
+            .enumerate()
+            .for_each(|(pair_idx, pair_dst)| {
+                let mut h = salt_mid.clone();
+                h.update((pair_idx as u64).to_le_bytes());
+                let d: [u8; 64] = h.finalize().into();
+                pair_dst[0].copy_from_slice(&d[0..32]);
+                if pair_dst.len() > 1 {
+                    pair_dst[1].copy_from_slice(&d[32..64]);
+                }
+            });
+
+        let hold_cw = shape.r_total * shape.n0 * 8 <= (768usize << 20);
+        let (cw0, leaves) = if hold_cw {
+            let cw = encode_level0_column_major_ext5(&fp, &shape, &ext);
+            let b0 = 1usize << k0;
+            let leaves: Vec<Digest400> = (0..n_leaves_0)
+                .into_par_iter()
+                .map(|f_idx| {
+                    let js = shape.level0.fiber_point_indices(k0, f_idx);
+                    let mut fiber_buf = Vec::with_capacity(b0 * r_total);
+                    for j in js {
+                        fiber_buf.extend_from_slice(&cw[j * r_total..(j + 1) * r_total]);
+                    }
+                    hash_whir_ext5_s0_fiber(&s0_tree_nonce, f_idx, &fiber_salts[f_idx], &fiber_buf)
+                })
+                .collect();
+            (cw, leaves)
+        } else {
+            let leaves =
+                stream_level0_fiber_leaves_ext5(&fp, &shape, &ext, &s0_tree_nonce, &fiber_salts);
+            (Vec::new(), leaves)
+        };
+
+        let (tree0, root) = build_whir_tree_ext5(&s0_tree_nonce, 0, leaves);
+
+        WhirCommittedPcs61Ext5 {
+            ef,
+            shape,
+            ext,
+            internal_gmask,
+            s0_tree_nonce,
+            fiber_salts,
+            tree0,
+            root,
+            cw0,
+        }
+    }
+
+    fn open_stage0_fibers(
+        &self,
+        fiber_indices: &[usize],
+    ) -> (Vec<u64>, Vec<[u8; 32]>, Vec<Digest400>) {
+        let sh = &self.shape;
+        let k0 = sh.k_schedule[0];
+        let b0 = 1usize << k0;
+        let mut all_js = Vec::with_capacity(fiber_indices.len() * b0);
+        for &f_idx in fiber_indices {
+            all_js.extend(sh.level0.fiber_point_indices(k0, f_idx));
+        }
+        let cols: Vec<Vec<u64>> = if !self.cw0.is_empty() {
+            all_js
+                .par_iter()
+                .map(|&j| self.cw0[j * sh.r_total..(j + 1) * sh.r_total].to_vec())
+                .collect()
+        } else {
+            stream_level0_selected_columns_ext5(&self.ef.fp, sh, &self.ext, &all_js)
+        };
+        let mut flat_vals = Vec::with_capacity(all_js.len() * sh.r_total);
+        for col in cols {
+            flat_vals.extend_from_slice(&col);
+        }
+        let salts = fiber_indices.iter().map(|&f| self.fiber_salts[f]).collect();
+        let siblings = extract_siblings_ext5(&self.tree0, fiber_indices);
+        (flat_vals, salts, siblings)
+    }
+}
+
+#[inline]
+fn eval_slot_u64_ext5(
+    fp: &FastPrime61,
+    sw: &[(usize, Ext5)],
+    v_families: &[Vec<u64>],
+    j: usize,
+) -> Ext5 {
+    let mut acc = [0u64; 5];
+    let mut s = [0u128; 5];
+    for (k, &(vi, w_ext)) in sw.iter().enumerate() {
+        let vj = v_families[vi][j] as u128;
+        if vj != 0 {
+            s[0] += (w_ext[0] as u128) * vj;
+            s[1] += (w_ext[1] as u128) * vj;
+            s[2] += (w_ext[2] as u128) * vj;
+            s[3] += (w_ext[3] as u128) * vj;
+            s[4] += (w_ext[4] as u128) * vj;
+        }
+        if (k & 15) == 15 {
+            for limb in 0..5 {
+                acc[limb] = fp.add(acc[limb], fp.red128(s[limb]));
+                s[limb] = 0;
+            }
+        }
+    }
+    for limb in 0..5 {
+        acc[limb] = fp.add(acc[limb], fp.red128(s[limb]));
+    }
+    acc
+}
+
+#[inline]
+fn eval_slot_ext5(ef: &Ext5Field, sw: &[(usize, Ext5)], vf_ext: &[Vec<Ext5>], j: usize) -> Ext5 {
+    let mut acc = ef.zero();
+    for &(vi, w_ext) in sw {
+        let vj = vf_ext[vi][j];
+        if vj != [0; 5] {
+            acc = ef.add(acc, ef.mul(w_ext, vj));
+        }
+    }
+    acc
+}
+
+#[inline]
+fn comb_base_ext5(fp: &FastPrime61, eq_w: &[Ext5], xs: &[u64]) -> Ext5 {
+    let mut s = [0u128; 5];
+    for (w, &x) in eq_w.iter().zip(xs.iter()) {
+        let xu = x as u128;
+        if xu != 0 {
+            s[0] += (w[0] as u128) * xu;
+            s[1] += (w[1] as u128) * xu;
+            s[2] += (w[2] as u128) * xu;
+            s[3] += (w[3] as u128) * xu;
+            s[4] += (w[4] as u128) * xu;
+        }
+    }
+    [
+        fp.red128(s[0]),
+        fp.red128(s[1]),
+        fp.red128(s[2]),
+        fp.red128(s[3]),
+        fp.red128(s[4]),
+    ]
+}
+
+impl WhirCommittedPcs61Ext5 {
+    fn run_slot_row_sumcheck_ext5(
+        &self,
+        log_n: usize,
+        v_families: &[Vec<u64>],
+        claims: &[SlotLinearClaim],
+        tr: &mut PcsTranscript512,
+    ) -> (Ext5, Vec<[Ext5; 3]>, Vec<Ext5>, Ext5) {
+        let fp = &self.ef.fp;
+        let ef = &self.ef;
+        let sh = &self.shape;
+        let n_poly = 1usize << log_n;
+        assert!(log_n <= sh.mc && sh.c.is_multiple_of(n_poly));
+        let polys_per_row = sh.c / n_poly;
+        let usable_slots = sh.usable_rows * polys_per_row;
+
+        tr.absorb_bytes(&sh.root_shape_tag());
+        tr.absorb_bytes(&(claims.len() as u64).to_le_bytes());
+        for cl in claims {
+            tr.absorb_bytes(&cl.rhs.to_le_bytes());
+        }
+
+        let beta = tr.squeeze_ext5(ef, 1);
+        let mut slot_sparse: Vec<Vec<(usize, Ext5)>> = vec![Vec::new(); usable_slots];
+        let mut beta_pw = ef.one();
+        for cl in claims {
+            for (vf_idx, slot_terms) in &cl.terms {
+                for &(slot, w_u64) in slot_terms {
+                    assert!(slot < usable_slots, "claim touches ZK blinding rows!");
+                    let contrib = ef.scale(beta_pw, w_u64);
+                    let list = &mut slot_sparse[slot];
+                    if let Some(entry) = list.iter_mut().find(|x| x.0 == *vf_idx) {
+                        entry.1 = ef.add(entry.1, contrib);
+                    } else {
+                        list.push((*vf_idx, contrib));
+                    }
+                }
+            }
+            beta_pw = ef.mul(beta_pw, beta);
+        }
+        for sw in &mut slot_sparse {
+            sw.retain(|&(_, w_ext)| w_ext != [0; 5]);
+        }
+
+        let gmask_sum = self.internal_gmask.hypercube_sum("pcs_sc");
+        tr.absorb_ext5(&gmask_sum);
+        let mut rho = tr.squeeze_ext5(ef, 50);
+        if rho == [0; 5] {
+            rho = [1, 0, 0, 0, 0];
+        }
+
+        let total_cells = sh.rd * sh.c;
+        let m_bits = sh.mc + sh.mr;
+        let mut sumcheck_rounds = Vec::with_capacity(m_bits);
+        let mut z_challenges = Vec::with_capacity(m_bits);
+
+        let (mut a_tbl, mut m_tbl, mut cur_len, start_round) = if n_poly >= 8
+            && m_bits >= 4
+            && total_cells >= (1usize << 19)
+        {
+            let unmasked0 = (0..usable_slots)
+                .into_par_iter()
+                .map(|slot| {
+                    let sw = &slot_sparse[slot];
+                    if sw.is_empty() {
+                        return [ef.zero(); 3];
+                    }
+                    let base_idx = slot * n_poly;
+                    let r = base_idx >> sh.mc;
+                    let c_base = base_idx & (sh.c - 1);
+                    let ext_slice = &self.ext[r * sh.w0 + c_base..r * sh.w0 + c_base + n_poly];
+                    let mut acc = [ef.zero(); 3];
+                    for u_loc in 0..(n_poly / 2) {
+                        let a0 = eval_slot_u64_ext5(fp, sw, v_families, 2 * u_loc);
+                        let a1 = eval_slot_u64_ext5(fp, sw, v_families, 2 * u_loc + 1);
+                        let m0 = ext_slice[2 * u_loc];
+                        let m1 = ext_slice[2 * u_loc + 1];
+                        let dm = fp.sub(m1, m0);
+                        let da = ef.sub(a1, a0);
+                        acc[0] = ef.add(acc[0], ef.scale(a0, m0));
+                        acc[1] = ef.add(acc[1], ef.add(ef.scale(a0, dm), ef.scale(da, m0)));
+                        acc[2] = ef.add(acc[2], ef.scale(da, dm));
+                    }
+                    acc
+                })
+                .reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                );
+            let m0_v = self
+                .internal_gmask
+                .blind_round_poly("pcs_sc", 0, &[], rho, &unmasked0);
+            let m0_arr = [m0_v[0], m0_v[1], m0_v[2]];
+            for ck in &m0_arr {
+                tr.absorb_ext5(ck);
+            }
+            let r_0 = tr.squeeze_ext5(ef, 51);
+            sumcheck_rounds.push(m0_arr);
+            z_challenges.push(r_0);
+
+            let mut vf_ext: Vec<Vec<Ext5>> = v_families
+                .par_iter()
+                .map(|vf| {
+                    (0..(n_poly / 2))
+                        .map(|u| {
+                            let (v0, v1) = (vf[2 * u], vf[2 * u + 1]);
+                            ef.add([v0, 0, 0, 0, 0], ef.scale(r_0, fp.sub(v1, v0)))
+                        })
+                        .collect()
+                })
+                .collect();
+            let eq2 = [ef.sub(ef.one(), r_0), r_0];
+
+            let unmasked1 = (0..usable_slots)
+                .into_par_iter()
+                .map(|slot| {
+                    let sw = &slot_sparse[slot];
+                    if sw.is_empty() {
+                        return [ef.zero(); 3];
+                    }
+                    let base_idx = slot * n_poly;
+                    let r = base_idx >> sh.mc;
+                    let c_base = base_idx & (sh.c - 1);
+                    let ext_slice = &self.ext[r * sh.w0 + c_base..r * sh.w0 + c_base + n_poly];
+                    let mut acc = [ef.zero(); 3];
+                    for q in 0..(n_poly / 4) {
+                        let a0 = eval_slot_ext5(ef, sw, &vf_ext, 2 * q);
+                        let a1 = eval_slot_ext5(ef, sw, &vf_ext, 2 * q + 1);
+                        let m0 = comb_base_ext5(fp, &eq2, &ext_slice[4 * q..4 * q + 2]);
+                        let m1 = comb_base_ext5(fp, &eq2, &ext_slice[4 * q + 2..4 * q + 4]);
+                        let da = ef.sub(a1, a0);
+                        let dm = ef.sub(m1, m0);
+                        acc[0] = ef.add(acc[0], ef.mul(a0, m0));
+                        acc[1] = ef.add(acc[1], ef.add(ef.mul(a0, dm), ef.mul(da, m0)));
+                        acc[2] = ef.add(acc[2], ef.mul(da, dm));
+                    }
+                    acc
+                })
+                .reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                );
+            let m1_v =
+                self.internal_gmask
+                    .blind_round_poly("pcs_sc", 1, &z_challenges, rho, &unmasked1);
+            let m1_arr = [m1_v[0], m1_v[1], m1_v[2]];
+            for ck in &m1_arr {
+                tr.absorb_ext5(ck);
+            }
+            let r_1 = tr.squeeze_ext5(ef, 52);
+            sumcheck_rounds.push(m1_arr);
+            z_challenges.push(r_1);
+
+            vf_ext.par_iter_mut().for_each(|vf| {
+                let h = vf.len() / 2;
+                for u in 0..h {
+                    let (x0, x1) = (vf[2 * u], vf[2 * u + 1]);
+                    vf[u] = ef.add(x0, ef.mul(r_1, ef.sub(x1, x0)));
+                }
+                vf.truncate(h);
+            });
+            let eq4 = ef.build_eq_le(&[r_0, r_1]);
+
+            let unmasked2 = (0..usable_slots)
+                .into_par_iter()
+                .map(|slot| {
+                    let sw = &slot_sparse[slot];
+                    if sw.is_empty() {
+                        return [ef.zero(); 3];
+                    }
+                    let base_idx = slot * n_poly;
+                    let r = base_idx >> sh.mc;
+                    let c_base = base_idx & (sh.c - 1);
+                    let ext_slice = &self.ext[r * sh.w0 + c_base..r * sh.w0 + c_base + n_poly];
+                    let mut acc = [ef.zero(); 3];
+                    for o in 0..(n_poly / 8) {
+                        let a0 = eval_slot_ext5(ef, sw, &vf_ext, 2 * o);
+                        let a1 = eval_slot_ext5(ef, sw, &vf_ext, 2 * o + 1);
+                        let m0 = comb_base_ext5(fp, &eq4, &ext_slice[8 * o..8 * o + 4]);
+                        let m1 = comb_base_ext5(fp, &eq4, &ext_slice[8 * o + 4..8 * o + 8]);
+                        let da = ef.sub(a1, a0);
+                        let dm = ef.sub(m1, m0);
+                        acc[0] = ef.add(acc[0], ef.mul(a0, m0));
+                        acc[1] = ef.add(acc[1], ef.add(ef.mul(a0, dm), ef.mul(da, m0)));
+                        acc[2] = ef.add(acc[2], ef.mul(da, dm));
+                    }
+                    acc
+                })
+                .reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                );
+            let m2_v =
+                self.internal_gmask
+                    .blind_round_poly("pcs_sc", 2, &z_challenges, rho, &unmasked2);
+            let m2_arr = [m2_v[0], m2_v[1], m2_v[2]];
+            for ck in &m2_arr {
+                tr.absorb_ext5(ck);
+            }
+            let r_2 = tr.squeeze_ext5(ef, 53);
+            sumcheck_rounds.push(m2_arr);
+            z_challenges.push(r_2);
+
+            let n_3 = n_poly / 8;
+            vf_ext.par_iter_mut().for_each(|vf| {
+                for u in 0..n_3 {
+                    let (x0, x1) = (vf[2 * u], vf[2 * u + 1]);
+                    vf[u] = ef.add(x0, ef.mul(r_2, ef.sub(x1, x0)));
+                }
+                vf.truncate(n_3);
+            });
+            let eq8 = ef.build_eq_le(&[r_0, r_1, r_2]);
+            let len3 = total_cells / 8;
+            let m_tbl3: Vec<Ext5> = (0..len3)
+                .into_par_iter()
+                .map(|o| {
+                    let idx0 = 8 * o;
+                    let r = idx0 >> sh.mc;
+                    let c0 = idx0 & (sh.c - 1);
+                    comb_base_ext5(fp, &eq8, &self.ext[r * sh.w0 + c0..r * sh.w0 + c0 + 8])
+                })
+                .collect();
+            let mut a_tbl3 = vec![ef.zero(); len3];
+            a_tbl3[..usable_slots * n_3]
+                .par_chunks_mut(n_3)
+                .enumerate()
+                .for_each(|(slot, dst)| {
+                    let sw = &slot_sparse[slot];
+                    if sw.is_empty() {
+                        return;
+                    }
+                    for (j, cell) in dst.iter_mut().enumerate() {
+                        *cell = eval_slot_ext5(ef, sw, &vf_ext, j);
+                    }
+                });
+            (a_tbl3, m_tbl3, len3, 3usize)
+        } else {
+            let mut a_tbl0 = vec![ef.zero(); total_cells];
+            a_tbl0[..usable_slots * n_poly]
+                .par_chunks_mut(n_poly)
+                .enumerate()
+                .for_each(|(slot, dst)| {
+                    let sw = &slot_sparse[slot];
+                    if sw.is_empty() {
+                        return;
+                    }
+                    for (j, cell) in dst.iter_mut().enumerate() {
+                        *cell = eval_slot_u64_ext5(fp, sw, v_families, j);
+                    }
+                });
+            let half0 = total_cells / 2;
+            let eval_r0 = |u: usize| -> [Ext5; 3] {
+                let idx0 = 2 * u;
+                let r = idx0 >> sh.mc;
+                let c0_idx = idx0 & (sh.c - 1);
+                let m0 = self.ext[r * sh.w0 + c0_idx];
+                let m1 = self.ext[r * sh.w0 + c0_idx + 1];
+                let dm = fp.sub(m1, m0);
+                let a0 = a_tbl0[idx0];
+                let a1 = a_tbl0[idx0 + 1];
+                let da = ef.sub(a1, a0);
+                [
+                    ef.scale(a0, m0),
+                    ef.add(ef.scale(a0, dm), ef.scale(da, m0)),
+                    ef.scale(da, dm),
+                ]
+            };
+            let unmasked0 = if half0 >= 2048 {
+                (0..half0).into_par_iter().map(eval_r0).reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                )
+            } else {
+                let mut acc = [ef.zero(); 3];
+                for u in 0..half0 {
+                    let x = eval_r0(u);
+                    for k in 0..3 {
+                        acc[k] = ef.add(acc[k], x[k]);
+                    }
+                }
+                acc
+            };
+            let masked0_v = self
+                .internal_gmask
+                .blind_round_poly("pcs_sc", 0, &[], rho, &unmasked0);
+            let masked0 = [masked0_v[0], masked0_v[1], masked0_v[2]];
+            for ck in &masked0 {
+                tr.absorb_ext5(ck);
+            }
+            let r_0 = tr.squeeze_ext5(ef, 51);
+            sumcheck_rounds.push(masked0);
+            z_challenges.push(r_0);
+
+            let m_tbl1: Vec<Ext5> = (0..half0)
+                .into_par_iter()
+                .map(|u| {
+                    let idx0 = 2 * u;
+                    let r = idx0 >> sh.mc;
+                    let c0_idx = idx0 & (sh.c - 1);
+                    let m0 = self.ext[r * sh.w0 + c0_idx];
+                    let m1 = self.ext[r * sh.w0 + c0_idx + 1];
+                    ef.add([m0, 0, 0, 0, 0], ef.scale(r_0, fp.sub(m1, m0)))
+                })
+                .collect();
+            let a_tbl1: Vec<Ext5> = (0..half0)
+                .into_par_iter()
+                .map(|u| {
+                    let (x0, x1) = (a_tbl0[2 * u], a_tbl0[2 * u + 1]);
+                    ef.add(x0, ef.mul(r_0, ef.sub(x1, x0)))
+                })
+                .collect();
+            drop(a_tbl0);
+            (a_tbl1, m_tbl1, half0, 1usize)
+        };
+
+        let mut scratch = Vec::with_capacity(cur_len / 2);
+        for round in start_round..m_bits {
+            let half = cur_len / 2;
+            let eval_pair = |u: usize| -> [Ext5; 3] {
+                let (a0, a1) = (a_tbl[2 * u], a_tbl[2 * u + 1]);
+                let (m0, m1) = (m_tbl[2 * u], m_tbl[2 * u + 1]);
+                let da = ef.sub(a1, a0);
+                let dm = ef.sub(m1, m0);
+                [
+                    ef.mul(a0, m0),
+                    ef.add(ef.mul(a0, dm), ef.mul(da, m0)),
+                    ef.mul(da, dm),
+                ]
+            };
+            let unmasked = if half >= 2048 {
+                (0..half).into_par_iter().map(eval_pair).reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                )
+            } else {
+                let mut acc = [ef.zero(); 3];
+                for u in 0..half {
+                    let x = eval_pair(u);
+                    for k in 0..3 {
+                        acc[k] = ef.add(acc[k], x[k]);
+                    }
+                }
+                acc
+            };
+            let masked_v = self.internal_gmask.blind_round_poly(
+                "pcs_sc",
+                round,
+                &z_challenges,
+                rho,
+                &unmasked,
+            );
+            let masked = [masked_v[0], masked_v[1], masked_v[2]];
+            for ck in &masked {
+                tr.absorb_ext5(ck);
+            }
+            let r_i = tr.squeeze_ext5(ef, 51 + round as u64);
+            sumcheck_rounds.push(masked);
+            z_challenges.push(r_i);
+
+            if half >= 4096 {
+                scratch.clear();
+                (0..half)
+                    .into_par_iter()
+                    .map(|u| {
+                        let (x0, x1) = (a_tbl[2 * u], a_tbl[2 * u + 1]);
+                        ef.add(x0, ef.mul(r_i, ef.sub(x1, x0)))
+                    })
+                    .collect_into_vec(&mut scratch);
+                std::mem::swap(&mut a_tbl, &mut scratch);
+
+                scratch.clear();
+                (0..half)
+                    .into_par_iter()
+                    .map(|u| {
+                        let (x0, x1) = (m_tbl[2 * u], m_tbl[2 * u + 1]);
+                        ef.add(x0, ef.mul(r_i, ef.sub(x1, x0)))
+                    })
+                    .collect_into_vec(&mut scratch);
+                std::mem::swap(&mut m_tbl, &mut scratch);
+            } else {
+                for u in 0..half {
+                    let (a0, a1) = (a_tbl[2 * u], a_tbl[2 * u + 1]);
+                    a_tbl[u] = ef.add(a0, ef.mul(r_i, ef.sub(a1, a0)));
+                    let (m0, m1) = (m_tbl[2 * u], m_tbl[2 * u + 1]);
+                    m_tbl[u] = ef.add(m0, ef.mul(r_i, ef.sub(m1, m0)));
+                }
+                a_tbl.truncate(half);
+                m_tbl.truncate(half);
+            }
+            cur_len = half;
+        }
+
+        let m_eval = m_tbl[0];
+        tr.absorb_ext5(&m_eval);
+        (gmask_sum, sumcheck_rounds, z_challenges, m_eval)
+    }
+
+    fn prove_matrix_to_f0_ext5(
+        &self,
+        log_n: usize,
+        v_families: &[Vec<u64>],
+        claims: &[SlotLinearClaim],
+        tr: &mut PcsTranscript512,
+    ) -> (WhirMatrixHeader61Ext5, Vec<Ext5>, Vec<Ext5>) {
+        let fp = &self.ef.fp;
+        let ef = &self.ef;
+        let sh = &self.shape;
+        let m_bits = sh.mc + sh.mr;
+
+        let (gmask_sum, sumcheck_rounds, z_challenges, m_eval) =
+            self.run_slot_row_sumcheck_ext5(log_n, v_families, claims, tr);
+
+        let z_col = &z_challenges[..sh.mc];
+        let z_row = &z_challenges[sh.mc..];
+        let eq_row = ef.build_eq_le(z_row);
+        let u_eval = combine_rows_ext5_whir(fp, &self.ext, sh.w0, &eq_row);
+
+        let p_gmask = pack_5_rows_ext5(&self.ext, sh.w0, sh.rd);
+        let z_gm = pack_5_rows_ext5(&self.ext, sh.w0, sh.rd + 5);
+
+        let (v_g, v_at) = build_internal_gmask_weight_vecs_ext5(ef, m_bits, &z_challenges);
+        let mut s_g = ef.zero();
+        let mut s_at = ef.zero();
+        for u in 0..v_g.len() {
+            s_g = ef.add(s_g, ef.mul(v_g[u], z_gm[u]));
+            s_at = ef.add(s_at, ef.mul(v_at[u], z_gm[u]));
+        }
+        tr.absorb_ext5(&s_g);
+        tr.absorb_ext5(&s_at);
+        let mut beta_gm = tr.squeeze_ext5(ef, 300);
+        if beta_gm == [0; 5] {
+            beta_gm = [1, 0, 0, 0, 0];
+        }
+        let p_gmask_hat: Vec<Ext5> = p_gmask
+            .par_iter()
+            .zip(z_gm.par_iter())
+            .map(|(&p, &z)| ef.add(p, ef.mul(beta_gm, z)))
+            .collect();
+
+        let lam1 = tr.squeeze_ext5(ef, 301);
+        let lam2 = tr.squeeze_ext5(ef, 302);
+
+        let eq_col = ef.build_eq_le(z_col);
+        let mut v_eval_pad = vec![ef.zero(); sh.w0];
+        v_eval_pad[..sh.c].copy_from_slice(&eq_col);
+
+        let mut v_gm_pad = vec![ef.zero(); sh.w0];
+        for u in 0..v_g.len() {
+            v_gm_pad[u] = ef.add(ef.mul(lam1, v_g[u]), ef.mul(lam2, v_at[u]));
+        }
+
+        let lg_w0 = sh.mc + 1;
+        let mut u_ev_cur = u_eval.clone();
+        let mut p_gm_cur = p_gmask_hat.clone();
+        let mut coeff_sumcheck_rounds = Vec::with_capacity(lg_w0);
+        let mut zeta = Vec::with_capacity(lg_w0);
+        let mut len_c = sh.w0;
+
+        for r_idx in 0..lg_w0 {
+            let half = len_c / 2;
+            let eval_c = |u: usize| -> [Ext5; 3] {
+                let (ve0, ve1) = (v_eval_pad[2 * u], v_eval_pad[2 * u + 1]);
+                let (ue0, ue1) = (u_ev_cur[2 * u], u_ev_cur[2 * u + 1]);
+                let dve = ef.sub(ve1, ve0);
+                let due = ef.sub(ue1, ue0);
+
+                let (vg0, vg1) = (v_gm_pad[2 * u], v_gm_pad[2 * u + 1]);
+                let (pg0, pg1) = (p_gm_cur[2 * u], p_gm_cur[2 * u + 1]);
+                let dvg = ef.sub(vg1, vg0);
+                let dpg = ef.sub(pg1, pg0);
+
+                let c0 = ef.add(ef.mul(ve0, ue0), ef.mul(vg0, pg0));
+                let c1 = ef.add(
+                    ef.add(ef.mul(ve0, due), ef.mul(dve, ue0)),
+                    ef.add(ef.mul(vg0, dpg), ef.mul(dvg, pg0)),
+                );
+                let c2 = ef.add(ef.mul(dve, due), ef.mul(dvg, dpg));
+                [c0, c1, c2]
+            };
+            let poly = if half >= 2048 {
+                (0..half).into_par_iter().map(eval_c).reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                )
+            } else {
+                let mut acc = [ef.zero(); 3];
+                for u in 0..half {
+                    let x = eval_c(u);
+                    for k in 0..3 {
+                        acc[k] = ef.add(acc[k], x[k]);
+                    }
+                }
+                acc
+            };
+            for ck in &poly {
+                tr.absorb_ext5(ck);
+            }
+            let z_i = tr.squeeze_ext5(ef, 400 + r_idx as u64);
+            coeff_sumcheck_rounds.push(poly);
+            zeta.push(z_i);
+
+            let fold_in = |v: &mut Vec<Ext5>| {
+                if half >= 4096 {
+                    *v = (0..half)
+                        .into_par_iter()
+                        .map(|u| ef.add(v[2 * u], ef.mul(z_i, ef.sub(v[2 * u + 1], v[2 * u]))))
+                        .collect();
+                } else {
+                    for u in 0..half {
+                        let (x0, x1) = (v[2 * u], v[2 * u + 1]);
+                        v[u] = ef.add(x0, ef.mul(z_i, ef.sub(x1, x0)));
+                    }
+                    v.truncate(half);
+                }
+            };
+            fold_in(&mut v_eval_pad);
+            fold_in(&mut u_ev_cur);
+            fold_in(&mut v_gm_pad);
+            fold_in(&mut p_gm_cur);
+            len_c = half;
+        }
+
+        let u_eval_at_zeta = u_ev_cur[0];
+        let p_gmask_hat_at_zeta = p_gm_cur[0];
+        tr.absorb_ext5(&u_eval_at_zeta);
+        tr.absorb_ext5(&p_gmask_hat_at_zeta);
+
+        let gamma = tr.squeeze_ext5(ef, 500);
+        let non_prox = sh.rd + 10;
+        let mut prox_weights = Vec::with_capacity(sh.r_total);
+        let mut g_pw = ef.one();
+        for _ in 0..non_prox {
+            prox_weights.push(g_pw);
+            g_pw = ef.mul(g_pw, gamma);
+        }
+        prox_weights.push([1, 0, 0, 0, 0]);
+        prox_weights.push([0, 1, 0, 0, 0]);
+        prox_weights.push([0, 0, 1, 0, 0]);
+        prox_weights.push([0, 0, 0, 1, 0]);
+        prox_weights.push([0, 0, 0, 0, 1]);
+        let u_prox = combine_rows_ext5_whir(fp, &self.ext, sh.w0, &prox_weights);
+        let u_prox_at_zeta = eval_mle_ext5(ef, &u_prox, &zeta);
+        tr.absorb_ext5(&u_prox_at_zeta);
+
+        let theta1 = tr.squeeze_ext5(ef, 501);
+        let theta2 = tr.squeeze_ext5(ef, 502);
+        let f0_poly: Vec<Ext5> = (0..sh.w0)
+            .into_par_iter()
+            .map(|k| {
+                ef.add(
+                    u_prox[k],
+                    ef.add(ef.mul(theta1, u_eval[k]), ef.mul(theta2, p_gmask_hat[k])),
+                )
+            })
+            .collect();
+
+        (
+            WhirMatrixHeader61Ext5 {
+                gmask_sum,
+                sumcheck_rounds,
+                m_eval,
+                z_gm_masks: [s_g, s_at],
+                coeff_sumcheck_rounds,
+                u_eval_at_zeta,
+                p_gmask_hat_at_zeta,
+                u_prox_at_zeta,
+            },
+            f0_poly,
+            zeta,
+        )
+    }
+
+    pub fn open_whir_slot_claims(
+        &self,
+        log_n: usize,
+        v_families: &[Vec<u64>],
+        claims: &[SlotLinearClaim],
+        context: &[u8],
+    ) -> WhirOpeningBundle61Ext5 {
+        let mut tr = PcsTranscript512::new("WHIR61_EXT5_OPEN", self.ef.fp.p, &self.root, context);
+        let (header, f0_poly, zeta) =
+            self.prove_matrix_to_f0_ext5(log_n, v_families, claims, &mut tr);
+        let (fold_rounds, lockstep_scs, final_ood_eval, final_poly, s0_fibers) =
+            prove_whir_cascade_core_ext5(
+                &self.ef,
+                &self.shape,
+                &self.s0_tree_nonce,
+                f0_poly,
+                &[zeta],
+                &mut tr,
+            );
+        let (s0_fiber_vals, s0_salts, s0_siblings) = self.open_stage0_fibers(&s0_fibers);
+
+        WhirOpeningBundle61Ext5 {
+            proof: WhirOpeningProof61Ext5 {
+                header,
+                s0_tree_nonce: self.s0_tree_nonce,
+                s0_fiber_vals,
+                s0_salts,
+                s0_siblings,
+                fold_rounds,
+                final_ood_eval,
+                final_poly,
+            },
+            lockstep_scs,
+        }
+    }
+}
+
+fn build_internal_gmask_weight_vecs_ext5(
+    ef: &Ext5Field,
+    m_bits: usize,
+    r: &[Ext5],
+) -> (Vec<Ext5>, Vec<Ext5>) {
+    let n_u = m_bits * 3;
+    let scale_g = ef.fp.pow(2, (m_bits - 1) as u64);
+    let two_scale_g = ef.fp.mul(2, scale_g);
+    let mut v_g = vec![ef.zero(); n_u];
+    let mut v_at = vec![ef.zero(); n_u];
+    for (j, &rj) in r.iter().enumerate() {
+        v_g[3 * j] = [two_scale_g, 0, 0, 0, 0];
+        v_g[3 * j + 1] = [scale_g, 0, 0, 0, 0];
+        v_g[3 * j + 2] = [scale_g, 0, 0, 0, 0];
+        v_at[3 * j] = ef.one();
+        v_at[3 * j + 1] = rj;
+        v_at[3 * j + 2] = ef.mul(rj, rj);
+    }
+    (v_g, v_at)
+}
+
+type WhirMatrixHeaderEvalExt5 = (Vec<Ext5>, Ext5, Ext5, Ext5, Ext5, Vec<Ext5>, Ext5);
+
+#[allow(clippy::too_many_arguments)]
+fn verify_matrix_header_ext5(
+    ef: &Ext5Field,
+    shape: &WhirShape61Ext5,
+    log_n: usize,
+    v_families: &[Vec<u64>],
+    claims: &[SlotLinearClaim],
+    hdr: &WhirMatrixHeader61Ext5,
+    tr: &mut PcsTranscript512,
+) -> Result<WhirMatrixHeaderEvalExt5, String> {
+    let fp = &ef.fp;
+    let n_poly = 1usize << log_n;
+    if log_n > shape.mc || !shape.c.is_multiple_of(n_poly) {
+        return Err("invalid log_n vs shape.mc".into());
+    }
+    let m_bits = shape.mc + shape.mr;
+    let lg_w0 = shape.mc + 1;
+    if hdr.sumcheck_rounds.len() != m_bits || hdr.coeff_sumcheck_rounds.len() != lg_w0 {
+        return Err("WhirMatrixHeader61Ext5 sumcheck length mismatch".into());
+    }
+    let polys_per_row = shape.c / n_poly;
+    let usable_slots = shape.usable_rows * polys_per_row;
+
+    tr.absorb_bytes(&shape.root_shape_tag());
+    tr.absorb_bytes(&(claims.len() as u64).to_le_bytes());
+    for cl in claims {
+        tr.absorb_bytes(&cl.rhs.to_le_bytes());
+    }
+
+    let beta = tr.squeeze_ext5(ef, 1);
+    let mut y_batch = ef.zero();
+    let mut beta_pows = Vec::with_capacity(claims.len());
+    let mut b_pw = ef.one();
+    for cl in claims {
+        y_batch = ef.add(y_batch, ef.scale(b_pw, cl.rhs % fp.p));
+        beta_pows.push(b_pw);
+        b_pw = ef.mul(b_pw, beta);
+    }
+
+    let (rho, z_challenges, masked_term) = verify_gmask61_ext5_rounds(
+        ef,
+        tr,
+        y_batch,
+        hdr.gmask_sum,
+        &hdr.sumcheck_rounds
+            .iter()
+            .map(|r| r.to_vec())
+            .collect::<Vec<_>>(),
+        2,
+        50,
+    )?;
+
+    let z_j = &z_challenges[..log_n];
+    let z_slot = &z_challenges[log_n..];
+    let eq_j = ef.build_eq_le(z_j);
+    let eq_slot = ef.build_eq_le(z_slot);
+    let vf_evals: Vec<Ext5> = v_families
+        .par_iter()
+        .map(|vf| {
+            let mut acc = ef.zero();
+            for (j, &vj) in vf.iter().enumerate() {
+                if vj != 0 {
+                    acc = ef.add(acc, ef.scale(eq_j[j], vj));
+                }
+            }
+            acc
+        })
+        .collect();
+
+    let mut a_eval = ef.zero();
+    for (q_idx, cl) in claims.iter().enumerate() {
+        let mut cl_ev = ef.zero();
+        for (vf_idx, slot_terms) in &cl.terms {
+            let mut slot_ev = ef.zero();
+            for &(slot, w_u64) in slot_terms {
+                if slot >= usable_slots {
+                    return Err("claim references ZK blinding slot".into());
+                }
+                slot_ev = ef.add(slot_ev, ef.scale(eq_slot[slot], w_u64));
+            }
+            cl_ev = ef.add(cl_ev, ef.mul(slot_ev, vf_evals[*vf_idx]));
+        }
+        a_eval = ef.add(a_eval, ef.mul(beta_pows[q_idx], cl_ev));
+    }
+
+    let rho_inv = ef.inv(rho);
+    let y_g = ef.mul(rho_inv, ef.sub(masked_term, ef.mul(a_eval, hdr.m_eval)));
+
+    tr.absorb_ext5(&hdr.m_eval);
+    tr.absorb_ext5(&hdr.z_gm_masks[0]);
+    tr.absorb_ext5(&hdr.z_gm_masks[1]);
+    let mut beta_gm = tr.squeeze_ext5(ef, 300);
+    if beta_gm == [0; 5] {
+        beta_gm = [1, 0, 0, 0, 0];
+    }
+    let lam1 = tr.squeeze_ext5(ef, 301);
+    let lam2 = tr.squeeze_ext5(ef, 302);
+
+    let g_hat = ef.add(hdr.gmask_sum, ef.mul(beta_gm, hdr.z_gm_masks[0]));
+    let y_g_hat = ef.add(y_g, ef.mul(beta_gm, hdr.z_gm_masks[1]));
+    let mut running = ef.add(
+        hdr.m_eval,
+        ef.add(ef.mul(lam1, g_hat), ef.mul(lam2, y_g_hat)),
+    );
+    let mut zeta = Vec::with_capacity(lg_w0);
+    for (r_idx, poly) in hdr.coeff_sumcheck_rounds.iter().enumerate() {
+        let p0 = poly[0];
+        let p1 = ef.add(poly[0], ef.add(poly[1], poly[2]));
+        if ef.add(p0, p1) != running {
+            return Err(format!("WHIR Ext5 coeff sumcheck round {r_idx} failed"));
+        }
+        for ck in poly {
+            tr.absorb_ext5(ck);
+        }
+        let z_i = tr.squeeze_ext5(ef, 400 + r_idx as u64);
+        zeta.push(z_i);
+        running = eval_poly_ext5(ef, poly, z_i);
+    }
+
+    let z_col = &z_challenges[..shape.mc];
+    let mut v_eval_zeta = ef.sub(ef.one(), zeta[shape.mc]);
+    for (&zc, &zt) in z_col.iter().zip(zeta[..shape.mc].iter()) {
+        let eq_i = ef.add(
+            ef.mul(ef.sub(ef.one(), zc), ef.sub(ef.one(), zt)),
+            ef.mul(zc, zt),
+        );
+        v_eval_zeta = ef.mul(v_eval_zeta, eq_i);
+    }
+
+    let (v_g, v_at) = build_internal_gmask_weight_vecs_ext5(ef, m_bits, &z_challenges);
+    let n_gm = v_g.len();
+    let k_gm = bitlen_usize(n_gm.saturating_sub(1)).max(1);
+    let eq_zeta_lo = ef.build_eq_le(&zeta[..k_gm]);
+    let mut zero_hi = ef.one();
+    for &zt in &zeta[k_gm..] {
+        zero_hi = ef.mul(zero_hi, ef.sub(ef.one(), zt));
+    }
+    let mut v_gm_lo = ef.zero();
+    for u in 0..n_gm {
+        let comb = ef.add(ef.mul(lam1, v_g[u]), ef.mul(lam2, v_at[u]));
+        v_gm_lo = ef.add(v_gm_lo, ef.mul(comb, eq_zeta_lo[u]));
+    }
+    let v_gm_zeta = ef.mul(v_gm_lo, zero_hi);
+
+    let want_term = ef.add(
+        ef.mul(v_eval_zeta, hdr.u_eval_at_zeta),
+        ef.mul(v_gm_zeta, hdr.p_gmask_hat_at_zeta),
+    );
+    if running != want_term {
+        return Err("WHIR Ext5 coeff sumcheck terminal check failed".into());
+    }
+
+    tr.absorb_ext5(&hdr.u_eval_at_zeta);
+    tr.absorb_ext5(&hdr.p_gmask_hat_at_zeta);
+    let gamma = tr.squeeze_ext5(ef, 500);
+    tr.absorb_ext5(&hdr.u_prox_at_zeta);
+    let theta1 = tr.squeeze_ext5(ef, 501);
+    let theta2 = tr.squeeze_ext5(ef, 502);
+
+    let f0_at_zeta = ef.add(
+        hdr.u_prox_at_zeta,
+        ef.add(
+            ef.mul(theta1, hdr.u_eval_at_zeta),
+            ef.mul(theta2, hdr.p_gmask_hat_at_zeta),
+        ),
+    );
+    let z_row = z_challenges[shape.mc..].to_vec();
+    Ok((z_row, beta_gm, gamma, theta1, theta2, zeta, f0_at_zeta))
+}
+
+fn squeeze_non_base_ood_ext5(ef: &Ext5Field, tr: &mut PcsTranscript512, tag: u64) -> Ext5 {
+    let mut z = tr.squeeze_ext5(ef, tag);
+    if z[1] == 0 && z[2] == 0 && z[3] == 0 && z[4] == 0 {
+        z[1] = 1;
+    }
+    z
+}
+
+fn build_monomial_tensor_ext5(ef: &Ext5Field, z: Ext5, log_w: usize) -> Vec<Ext5> {
+    let mut v = Vec::with_capacity(1usize << log_w);
+    v.push(ef.one());
+    let mut z_pow = z;
+    for _ in 0..log_w {
+        let cur_len = v.len();
+        for i in 0..cur_len {
+            let prod = ef.mul(v[i], z_pow);
+            v.push(prod);
+        }
+        z_pow = ef.mul(z_pow, z_pow);
+    }
+    v
+}
+
+fn eval_mle_ext5(ef: &Ext5Field, table: &[Ext5], pt: &[Ext5]) -> Ext5 {
+    let eq = ef.build_eq_le(pt);
+    assert_eq!(table.len(), eq.len());
+    let mut acc = ef.zero();
+    for (&t, &e) in table.iter().zip(eq.iter()) {
+        acc = ef.add(acc, ef.mul(t, e));
+    }
+    acc
+}
+
+type WhirCascadeProofExt5 = (
+    Vec<WhirFoldRoundProof61Ext5>,
+    Vec<Vec<[Ext5; 3]>>,
+    Ext5,
+    Vec<Ext5>,
+    Vec<usize>,
+);
+
+fn prove_whir_cascade_core_ext5(
+    ef: &Ext5Field,
+    shape: &WhirShape61Ext5,
+    base_nonce_seed: &[u8; 32],
+    mut cur_poly: Vec<Ext5>,
+    init_mle_pts: &[Vec<Ext5>],
+    tr: &mut PcsTranscript512,
+) -> WhirCascadeProofExt5 {
+    let fp = &ef.fp;
+    let num_rounds = shape.k_schedule.len();
+    let mut cur_level = shape.level0;
+
+    let mut w_acc = vec![ef.zero(); cur_poly.len()];
+    for (idx, pt) in init_mle_pts.iter().enumerate() {
+        let gamma_m = tr.squeeze_ext5(ef, 600 + idx as u64);
+        let eq_pt = ef.build_eq_le(pt);
+        for (dst, &e) in w_acc.iter_mut().zip(eq_pt.iter()) {
+            *dst = ef.add(*dst, ef.mul(gamma_m, e));
+        }
+    }
+
+    struct PendingFoldTreeExt5 {
+        ood_prev: Ext5,
+        level: CosetLevel61,
+        kr_next: usize,
+        cw_ext5: Vec<Ext5>,
+        tree_nonce: [u8; 32],
+        tree: Vec<Vec<Digest400>>,
+        root: Digest400,
+    }
+
+    let mut pending_trees: Vec<PendingFoldTreeExt5> =
+        Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut round_lockstep_scs: Vec<Vec<[Ext5; 3]>> = Vec::with_capacity(num_rounds);
+
+    for r in 0..num_rounds {
+        let kr = shape.k_schedule[r];
+        let w_len = cur_poly.len();
+        let z_ood = squeeze_non_base_ood_ext5(ef, tr, 700 + (r as u64) * 10);
+        let ood_eval = eval_poly_ext5(ef, &cur_poly, z_ood);
+        tr.absorb_ext5(&ood_eval);
+
+        let tau_ood = tr.squeeze_ext5(ef, 701 + (r as u64) * 10);
+        let ood_tensor = build_monomial_tensor_ext5(ef, z_ood, w_len.trailing_zeros() as usize);
+        w_acc
+            .par_iter_mut()
+            .zip(ood_tensor.par_iter())
+            .for_each(|(dst, &ot)| {
+                *dst = ef.add(*dst, ef.mul(tau_ood, ot));
+            });
+
+        let mut sc_rounds = Vec::with_capacity(kr);
+        let mut cur_w_len = w_len;
+        for step in 0..kr {
+            let half = cur_w_len / 2;
+            let eval_p = |u: usize| -> [Ext5; 3] {
+                let (w0, w1) = (w_acc[2 * u], w_acc[2 * u + 1]);
+                let (f0, f1) = (cur_poly[2 * u], cur_poly[2 * u + 1]);
+                let dw = ef.sub(w1, w0);
+                let df = ef.sub(f1, f0);
+                [
+                    ef.mul(w0, f0),
+                    ef.add(ef.mul(w0, df), ef.mul(dw, f0)),
+                    ef.mul(dw, df),
+                ]
+            };
+            let poly = if half >= 2048 {
+                (0..half).into_par_iter().map(eval_p).reduce(
+                    || [ef.zero(); 3],
+                    |a, b| [ef.add(a[0], b[0]), ef.add(a[1], b[1]), ef.add(a[2], b[2])],
+                )
+            } else {
+                let mut acc = [ef.zero(); 3];
+                for u in 0..half {
+                    let x = eval_p(u);
+                    for k in 0..3 {
+                        acc[k] = ef.add(acc[k], x[k]);
+                    }
+                }
+                acc
+            };
+            for ck in &poly {
+                tr.absorb_ext5(ck);
+            }
+            let alpha = tr.squeeze_ext5(ef, 702 + (r as u64) * 10 + step as u64);
+            sc_rounds.push(poly);
+
+            if half >= 4096 {
+                w_acc = (0..half)
+                    .into_par_iter()
+                    .map(|u| {
+                        ef.add(
+                            w_acc[2 * u],
+                            ef.mul(alpha, ef.sub(w_acc[2 * u + 1], w_acc[2 * u])),
+                        )
+                    })
+                    .collect();
+                cur_poly = (0..half)
+                    .into_par_iter()
+                    .map(|u| {
+                        ef.add(
+                            cur_poly[2 * u],
+                            ef.mul(alpha, ef.sub(cur_poly[2 * u + 1], cur_poly[2 * u])),
+                        )
+                    })
+                    .collect();
+            } else {
+                for u in 0..half {
+                    let (w0, w1) = (w_acc[2 * u], w_acc[2 * u + 1]);
+                    w_acc[u] = ef.add(w0, ef.mul(alpha, ef.sub(w1, w0)));
+                    let (f0, f1) = (cur_poly[2 * u], cur_poly[2 * u + 1]);
+                    cur_poly[u] = ef.add(f0, ef.mul(alpha, ef.sub(f1, f0)));
+                }
+                w_acc.truncate(half);
+                cur_poly.truncate(half);
+            }
+            cur_w_len = half;
+        }
+        round_lockstep_scs.push(sc_rounds);
+        cur_level = cur_level.fold(fp, kr);
+
+        if r + 1 < num_rounds {
+            let kr_next = shape.k_schedule[r + 1];
+            let mut nh = Sha256::new();
+            nh.update(b"WHIR61_EXT5_FOLD_NONCE_V3|");
+            nh.update(base_nonce_seed);
+            nh.update((r as u32).to_le_bytes());
+            let tree_nonce: [u8; 32] = nh.finalize().into();
+
+            let cw_ext5 = encode_ext5_poly_on_level(fp, &cur_level, &cur_poly);
+            let n_fibers = cur_level.npts >> kr_next;
+            let b_next = 1usize << kr_next;
+            let leaves: Vec<Digest400> = (0..n_fibers)
+                .into_par_iter()
+                .map(|f_idx| {
+                    let js = cur_level.fiber_point_indices(kr_next, f_idx);
+                    let mut fv = Vec::with_capacity(b_next);
+                    for j in js {
+                        fv.push(cw_ext5[j]);
+                    }
+                    hash_whir_ext5_fold_fiber(&tree_nonce, r + 1, f_idx, &fv)
+                })
+                .collect();
+            let (tree, root) = build_whir_tree_ext5(&tree_nonce, r + 1, leaves);
+            tr.absorb_bytes(&tree_nonce);
+            tr.absorb_digest400(&root);
+            pending_trees.push(PendingFoldTreeExt5 {
+                ood_prev: ood_eval,
+                level: cur_level,
+                kr_next,
+                cw_ext5,
+                tree_nonce,
+                tree,
+                root,
+            });
+        } else {
+            tr.absorb_poly5("WHIR61_EXT5_FINAL_POLY", &cur_poly);
+            let n_leaves_0 = shape.n0 >> shape.k_schedule[0];
+            let mut s0_fibers = tr.squeeze_distinct_cols(shape.t_queries, n_leaves_0);
+            s0_fibers.sort_unstable();
+
+            let mut cur_pts = s0_fibers.clone();
+            let mut fold_proofs = Vec::with_capacity(pending_trees.len());
+            for pt in &pending_trees {
+                let mut uniq_set = BTreeSet::new();
+                for &p_idx in &cur_pts {
+                    let (f_next, _) = pt.level.locate_in_fiber(pt.kr_next, p_idx);
+                    uniq_set.insert(f_next);
+                }
+                let uniq_fibers: Vec<usize> = uniq_set.into_iter().collect();
+                let mut opened_fibers =
+                    Vec::with_capacity(uniq_fibers.len() * (1usize << pt.kr_next));
+                for &f_idx in &uniq_fibers {
+                    for j in pt.level.fiber_point_indices(pt.kr_next, f_idx) {
+                        opened_fibers.push(pt.cw_ext5[j]);
+                    }
+                }
+                let siblings = extract_siblings_ext5(&pt.tree, &uniq_fibers);
+                fold_proofs.push(WhirFoldRoundProof61Ext5 {
+                    ood_eval_prev: pt.ood_prev,
+                    tree_nonce: pt.tree_nonce,
+                    root: pt.root,
+                    opened_fibers,
+                    siblings,
+                });
+                cur_pts = uniq_fibers;
+            }
+            return (
+                fold_proofs,
+                round_lockstep_scs,
+                ood_eval,
+                cur_poly,
+                s0_fibers,
+            );
+        }
+    }
+    unreachable!()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_whir_cascade_replay_and_trajectories_ext5(
+    ef: &Ext5Field,
+    shape: &WhirShape61Ext5,
+    init_claims: &[(Vec<Ext5>, Ext5)],
+    fold_rounds: &[WhirFoldRoundProof61Ext5],
+    lockstep_scs: &[Vec<[Ext5; 3]>],
+    final_ood_eval: Ext5,
+    final_poly: &[Ext5],
+    tr: &mut PcsTranscript512,
+) -> Result<(Vec<usize>, Vec<Vec<Ext5>>), String> {
+    let num_rounds = shape.k_schedule.len();
+    if fold_rounds.len() + 1 != num_rounds
+        || lockstep_scs.len() != num_rounds
+        || final_poly.len() != shape.w_final
+    {
+        return Err("WHIR Ext5 cascade round/final_poly shape mismatch".into());
+    }
+
+    let mut running = ef.zero();
+    let mut init_gammas = Vec::with_capacity(init_claims.len());
+    for (idx, (_, val)) in init_claims.iter().enumerate() {
+        let gm = tr.squeeze_ext5(ef, 600 + idx as u64);
+        init_gammas.push(gm);
+        running = ef.add(running, ef.mul(gm, *val));
+    }
+
+    let mut ood_challenges = Vec::with_capacity(num_rounds);
+    let mut ood_taus = Vec::with_capacity(num_rounds);
+    let mut round_alphas = Vec::with_capacity(num_rounds);
+    let mut all_alphas = Vec::new();
+
+    for r in 0..num_rounds {
+        let kr = shape.k_schedule[r];
+        if lockstep_scs[r].len() != kr {
+            return Err("WHIR Ext5 lockstep sumcheck inner count mismatch".into());
+        }
+        let ood_ev = if r + 1 < num_rounds {
+            fold_rounds[r].ood_eval_prev
+        } else {
+            final_ood_eval
+        };
+        let z_ood = squeeze_non_base_ood_ext5(ef, tr, 700 + (r as u64) * 10);
+        tr.absorb_ext5(&ood_ev);
+        let tau_ood = tr.squeeze_ext5(ef, 701 + (r as u64) * 10);
+        running = ef.add(running, ef.mul(tau_ood, ood_ev));
+        ood_challenges.push(z_ood);
+        ood_taus.push(tau_ood);
+
+        let mut alphas_r = Vec::with_capacity(kr);
+        for (step, poly) in lockstep_scs[r].iter().enumerate() {
+            let p0 = poly[0];
+            let p1 = ef.add(poly[0], ef.add(poly[1], poly[2]));
+            if ef.add(p0, p1) != running {
+                return Err(format!(
+                    "WHIR Ext5 lockstep sumcheck failed at round {r} step {step}"
+                ));
+            }
+            for ck in poly {
+                tr.absorb_ext5(ck);
+            }
+            let alpha = tr.squeeze_ext5(ef, 702 + (r as u64) * 10 + step as u64);
+            alphas_r.push(alpha);
+            all_alphas.push(alpha);
+            running = eval_poly_ext5(ef, poly, alpha);
+        }
+        round_alphas.push(alphas_r);
+
+        if r + 1 < num_rounds {
+            tr.absorb_bytes(&fold_rounds[r].tree_nonce);
+            tr.absorb_digest400(&fold_rounds[r].root);
+        } else {
+            tr.absorb_poly5("WHIR61_EXT5_FINAL_POLY", final_poly);
+        }
+    }
+
+    let tot_k = all_alphas.len();
+    let mut final_weights = vec![ef.zero(); shape.w_final];
+    for ((pt, _), &gm) in init_claims.iter().zip(init_gammas.iter()) {
+        let mut eq_prefix = gm;
+        for (&p_b, &a_b) in pt[..tot_k].iter().zip(all_alphas.iter()) {
+            let term = ef.add(
+                ef.mul(ef.sub(ef.one(), p_b), ef.sub(ef.one(), a_b)),
+                ef.mul(p_b, a_b),
+            );
+            eq_prefix = ef.mul(eq_prefix, term);
+        }
+        let eq_rem = ef.build_eq_le(&pt[tot_k..]);
+        for q in 0..shape.w_final {
+            final_weights[q] = ef.add(final_weights[q], ef.mul(eq_prefix, eq_rem[q]));
+        }
+    }
+
+    let mut alpha_offset = 0usize;
+    for r in 0..num_rounds {
+        let z_ood = ood_challenges[r];
+        let mut z_pow = z_ood;
+        let mut prefix_prod = ood_taus[r];
+        for &a_b in &all_alphas[alpha_offset..] {
+            let factor = ef.add(ef.sub(ef.one(), a_b), ef.mul(a_b, z_pow));
+            prefix_prod = ef.mul(prefix_prod, factor);
+            z_pow = ef.mul(z_pow, z_pow);
+        }
+        let mut cur_z = prefix_prod;
+        for fw in &mut final_weights {
+            *fw = ef.add(*fw, cur_z);
+            cur_z = ef.mul(cur_z, z_pow);
+        }
+        alpha_offset += shape.k_schedule[r];
+    }
+
+    let mut expected_running = ef.zero();
+    for q in 0..shape.w_final {
+        expected_running = ef.add(expected_running, ef.mul(final_weights[q], final_poly[q]));
+    }
+    if running != expected_running {
+        return Err("WHIR Ext5 terminal lockstep OOD/MLE check against final_poly failed".into());
+    }
+
+    let n_leaves_0 = shape.n0 >> shape.k_schedule[0];
+    let mut s0_fibers = tr.squeeze_distinct_cols(shape.t_queries, n_leaves_0);
+    s0_fibers.sort_unstable();
+    Ok((s0_fibers, round_alphas))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_stage0_matrix_fibers_ext5(
+    ef: &Ext5Field,
+    shape: &WhirShape61Ext5,
+    expected_root: &Digest400,
+    s0_tree_nonce: &[u8; 32],
+    z_row: &[Ext5],
+    beta_gm: Ext5,
+    gamma: Ext5,
+    theta1: Ext5,
+    theta2: Ext5,
+    s0_fibers: &[usize],
+    s0_fiber_vals: &[u64],
+    s0_salts: &[[u8; 32]],
+    s0_siblings: &[Digest400],
+) -> Result<Vec<Ext5>, String> {
+    let fp = &ef.fp;
+    let k0 = shape.k_schedule[0];
+    let b0 = 1usize << k0;
+    let n_q = s0_fibers.len();
+    let fiber_stride = b0 * shape.r_total;
+    if s0_salts.len() != n_q || s0_fiber_vals.len() != n_q * fiber_stride {
+        return Err("WHIR Ext5 Stage-0 fiber array length mismatch".into());
+    }
+    let n_leaves_0 = shape.n0 >> k0;
+    let leaf_hashes: Vec<Digest400> = (0..n_q)
+        .into_par_iter()
+        .map(|qi| {
+            let slice = &s0_fiber_vals[qi * fiber_stride..(qi + 1) * fiber_stride];
+            hash_whir_ext5_s0_fiber(s0_tree_nonce, s0_fibers[qi], &s0_salts[qi], slice)
+        })
+        .collect();
+    verify_whir_tree_multiproof_ext5(
+        expected_root,
+        s0_tree_nonce,
+        0,
+        n_leaves_0,
+        s0_fibers,
+        &leaf_hashes,
+        s0_siblings,
+    )?;
+
+    let eq_row = ef.build_eq_le(z_row);
+    let mut w_row = vec![ef.zero(); shape.r_total];
+    let mut g_pw = ef.one();
+    for w_slot in w_row.iter_mut().take(shape.rd + 10) {
+        *w_slot = g_pw;
+        g_pw = ef.mul(g_pw, gamma);
+    }
+    let e_basis: [Ext5; 5] = [
+        [1, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0],
+        [0, 0, 1, 0, 0],
+        [0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 1],
+    ];
+    for limb in 0..5 {
+        w_row[shape.rd + 10 + limb] = e_basis[limb];
+    }
+    for r in 0..shape.rd {
+        w_row[r] = ef.add(w_row[r], ef.mul(theta1, eq_row[r]));
+    }
+    for limb in 0..5 {
+        let gm_w = ef.mul(theta2, e_basis[limb]);
+        w_row[shape.rd + limb] = ef.add(w_row[shape.rd + limb], gm_w);
+        let zgm_w = ef.mul(gm_w, beta_gm);
+        w_row[shape.rd + 5 + limb] = ef.add(w_row[shape.rd + 5 + limb], zgm_w);
+    }
+
+    let total_pts = n_q * b0;
+    Ok((0..total_pts)
+        .into_par_iter()
+        .map(|idx| {
+            let col = &s0_fiber_vals[idx * shape.r_total..(idx + 1) * shape.r_total];
+            dot_ext5_base_whir(fp, &w_row, col)
+        })
+        .collect())
+}
+
+fn fold_fiber_evals_ext5(
+    ef: &Ext5Field,
+    vals: &[Ext5],
+    kr: usize,
+    x0_inv: u64,
+    zeta_inv_pows: &[u64],
+    b_inv: u64,
+    eq_alpha: &[Ext5],
+) -> Ext5 {
+    let b_len = 1usize << kr;
+    debug_assert_eq!(vals.len(), b_len);
+    let fp = &ef.fp;
+    let mut buf = vals.to_vec();
+
+    if kr > 0 {
+        for i in 0..b_len {
+            let r = i.reverse_bits() >> (usize::BITS - (kr as u32));
+            if i < r {
+                buf.swap(i, r);
+            }
+        }
+        let mut len = 2usize;
+        while len <= b_len {
+            let half = len / 2;
+            let step = b_len / len;
+            for st in (0..b_len).step_by(len) {
+                for j in 0..half {
+                    let u = buf[st + j];
+                    let v = ef.scale(buf[st + j + half], zeta_inv_pows[j * step]);
+                    buf[st + j] = ef.add(u, v);
+                    buf[st + j + half] = ef.sub(u, v);
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    let mut acc = ef.zero();
+    let mut scale_cur = b_inv;
+    for b in 0..b_len {
+        let pb_y = ef.scale(buf[b], scale_cur);
+        acc = ef.add(acc, ef.mul(eq_alpha[b], pb_y));
+        scale_cur = fp.mul(scale_cur, x0_inv);
+    }
+    acc
+}
+
+fn verify_whir_trajectories_full_ext5(
+    ef: &Ext5Field,
+    shape: &WhirShape61Ext5,
+    s0_fibers: &[usize],
+    s0_f0_evals: &[Ext5],
+    fold_rounds: &[WhirFoldRoundProof61Ext5],
+    round_alphas: &[Vec<Ext5>],
+    final_poly: &[Ext5],
+) -> Result<(), String> {
+    let fp = &ef.fp;
+    let num_rounds = shape.k_schedule.len();
+    let mut cur_level = shape.level0;
+    let mut cur_fibers = s0_fibers.to_vec();
+    let mut cur_fiber_evals = s0_f0_evals.to_vec();
+
+    for r in 0..num_rounds {
+        let kr = shape.k_schedule[r];
+        let b_len = 1usize << kr;
+        let b_inv = fp.inv(b_len as u64);
+        let eq_alpha = ef.build_eq_le(&round_alphas[r]);
+
+        let (_, zeta) = cur_level.fiber_base_and_zeta(fp, kr, 0);
+        let zeta_inv = fp.pow(zeta, (b_len - 1) as u64);
+        let mut zeta_inv_pows = Vec::with_capacity((b_len / 2).max(1));
+        let mut cur_z = 1u64;
+        for _ in 0..(b_len / 2).max(1) {
+            zeta_inv_pows.push(cur_z);
+            cur_z = fp.mul(cur_z, zeta_inv);
+        }
+
+        let x0s: Vec<u64> = cur_fibers
+            .iter()
+            .map(|&f_idx| cur_level.fiber_base_and_zeta(fp, kr, f_idx).0)
+            .collect();
+        let x0_invs = batch_invert_fp(fp, &x0s);
+
+        let folded_vals: Vec<Ext5> = (0..cur_fibers.len())
+            .into_par_iter()
+            .map(|i| {
+                let slice = &cur_fiber_evals[i * b_len..(i + 1) * b_len];
+                fold_fiber_evals_ext5(ef, slice, kr, x0_invs[i], &zeta_inv_pows, b_inv, &eq_alpha)
+            })
+            .collect();
+
+        let next_level = cur_level.fold(fp, kr);
+        if r + 1 < num_rounds {
+            let fr = &fold_rounds[r];
+            let kr_next = shape.k_schedule[r + 1];
+            let b_next = 1usize << kr_next;
+            let n_leaves_next = next_level.npts >> kr_next;
+
+            let mut uniq_set = BTreeSet::new();
+            let mut locs = Vec::with_capacity(cur_fibers.len());
+            for &p_idx in &cur_fibers {
+                let (f_next, sub_pos) = next_level.locate_in_fiber(kr_next, p_idx);
+                uniq_set.insert(f_next);
+                locs.push((f_next, sub_pos));
+            }
+            let uniq_fibers: Vec<usize> = uniq_set.into_iter().collect();
+            if fr.opened_fibers.len() != uniq_fibers.len() * b_next {
+                return Err(format!(
+                    "WHIR Ext5 round {} opened_fibers length mismatch",
+                    r + 1
+                ));
+            }
+
+            let leaf_hashes: Vec<Digest400> = (0..uniq_fibers.len())
+                .into_par_iter()
+                .map(|ui| {
+                    let fv = &fr.opened_fibers[ui * b_next..(ui + 1) * b_next];
+                    hash_whir_ext5_fold_fiber(&fr.tree_nonce, r + 1, uniq_fibers[ui], fv)
+                })
+                .collect();
+            verify_whir_tree_multiproof_ext5(
+                &fr.root,
+                &fr.tree_nonce,
+                r + 1,
+                n_leaves_next,
+                &uniq_fibers,
+                &leaf_hashes,
+                &fr.siblings,
+            )?;
+
+            let fiber_pos_map: BTreeMap<usize, usize> = uniq_fibers
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(pos, f)| (f, pos))
+                .collect();
+
+            for (i, &(f_next, sub_pos)) in locs.iter().enumerate() {
+                let ui = fiber_pos_map[&f_next];
+                let got = fr.opened_fibers[ui * b_next + sub_pos];
+                if folded_vals[i] != got {
+                    return Err(format!(
+                        "WHIR Ext5 round {} folding consistency failed at point {}",
+                        r + 1,
+                        cur_fibers[i]
+                    ));
+                }
+            }
+
+            cur_level = next_level;
+            cur_fibers = uniq_fibers;
+            cur_fiber_evals = fr.opened_fibers.clone();
+        } else {
+            let fin_err = (0..cur_fibers.len()).into_par_iter().find_map_any(|i| {
+                let p_idx = cur_fibers[i];
+                let y = next_level.point(fp, p_idx);
+                let want = eval_poly_ext5_at_base_whir(fp, final_poly, y);
+                if folded_vals[i] != want {
+                    Some(format!(
+                        "WHIR Ext5 final_poly consistency failed at point {p_idx}"
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some(e) = fin_err {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Public standalone zero-witness verifier for Quintic `WhirOpeningBundle61Ext5` (`>= 266`-bit RBR / `>= 128`-bit QROM)!
+#[allow(clippy::too_many_arguments)]
+pub fn verify_whir_pcs61_ext5(
+    fp: &FastPrime61,
+    shape: &WhirShape61Ext5,
+    root: &Digest400,
+    log_n: usize,
+    v_families: &[Vec<u64>],
+    claims: &[SlotLinearClaim],
+    context: &[u8],
+    bundle: &WhirOpeningBundle61Ext5,
+) -> Result<(), String> {
+    let ef = Ext5Field::new(*fp);
+    let mut tr = PcsTranscript512::new("WHIR61_EXT5_OPEN", fp.p, root, context);
+    let (z_row, beta_gm, gamma, theta1, theta2, zeta, f0_at_zeta) = verify_matrix_header_ext5(
+        &ef,
+        shape,
+        log_n,
+        v_families,
+        claims,
+        &bundle.proof.header,
+        &mut tr,
+    )?;
+
+    let (s0_fibers, round_alphas) = verify_whir_cascade_replay_and_trajectories_ext5(
+        &ef,
+        shape,
+        &[(zeta, f0_at_zeta)],
+        &bundle.proof.fold_rounds,
+        &bundle.lockstep_scs,
+        bundle.proof.final_ood_eval,
+        &bundle.proof.final_poly,
+        &mut tr,
+    )?;
+
+    let f0_evals = verify_stage0_matrix_fibers_ext5(
+        &ef,
+        shape,
+        root,
+        &bundle.proof.s0_tree_nonce,
+        &z_row,
+        beta_gm,
+        gamma,
+        theta1,
+        theta2,
+        &s0_fibers,
+        &bundle.proof.s0_fiber_vals,
+        &bundle.proof.s0_salts,
+        &bundle.proof.s0_siblings,
+    )?;
+
+    verify_whir_trajectories_full_ext5(
+        &ef,
+        shape,
+        &s0_fibers,
+        &f0_evals,
+        &bundle.proof.fold_rounds,
+        &round_alphas,
+        &bundle.proof.final_poly,
+    )
+}
+
+#[inline]
+fn pack_5_rows_ext5(ext: &[u64], w0: usize, r_start: usize) -> Vec<Ext5> {
+    (0..w0)
+        .map(|c| {
+            [
+                ext[r_start * w0 + c],
+                ext[(r_start + 1) * w0 + c],
+                ext[(r_start + 2) * w0 + c],
+                ext[(r_start + 3) * w0 + c],
+                ext[(r_start + 4) * w0 + c],
+            ]
+        })
+        .collect()
+}
+
+#[inline]
+fn dot_ext5_base_whir(fp: &FastPrime61, weights: &[Ext5], col: &[u64]) -> Ext5 {
+    debug_assert_eq!(weights.len(), col.len());
+    let mut acc = [0u64; 5];
+    for (cw, cc) in weights.chunks(32).zip(col.chunks(32)) {
+        let mut s = [0u128; 5];
+        for (&w, &v) in cw.iter().zip(cc.iter()) {
+            let v128 = v as u128;
+            s[0] += (w[0] as u128) * v128;
+            s[1] += (w[1] as u128) * v128;
+            s[2] += (w[2] as u128) * v128;
+            s[3] += (w[3] as u128) * v128;
+            s[4] += (w[4] as u128) * v128;
+        }
+        for k in 0..5 {
+            acc[k] = fp.add(acc[k], fp.red128(s[k]));
+        }
+    }
+    acc
+}
+
+#[inline]
+fn eval_poly_ext5_at_base_whir(fp: &FastPrime61, coeffs: &[Ext5], x: u64) -> Ext5 {
+    let mut a = [0u64; 5];
+    for c in coeffs.iter().rev() {
+        for k in 0..5 {
+            a[k] = fp.add(fp.mul(a[k], x), c[k]);
+        }
+    }
+    a
+}
+
+fn combine_rows_ext5_whir(
+    fp: &FastPrime61,
+    ext: &[u64],
+    w0: usize,
+    row_weights: &[Ext5],
+) -> Vec<Ext5> {
+    let r_cnt = row_weights.len();
+    let mut out = vec![[0u64; 5]; w0];
+    out.par_chunks_mut(512).enumerate().for_each(|(blk, dst)| {
+        let base_c = blk * 512;
+        for (dc, slot) in dst.iter_mut().enumerate() {
+            let c = base_c + dc;
+            let mut a = [0u64; 5];
+            let mut s = [0u128; 5];
+            for r in 0..r_cnt {
+                let v = ext[r * w0 + c] as u128;
+                let rw = row_weights[r];
+                s[0] += (rw[0] as u128) * v;
+                s[1] += (rw[1] as u128) * v;
+                s[2] += (rw[2] as u128) * v;
+                s[3] += (rw[3] as u128) * v;
+                s[4] += (rw[4] as u128) * v;
+                if (r & 31) == 31 {
+                    for k in 0..5 {
+                        a[k] = fp.add(a[k], fp.red128(s[k]));
+                        s[k] = 0;
+                    }
+                }
+            }
+            for k in 0..5 {
+                slot[k] = fp.add(a[k], fp.red128(s[k]));
+            }
+        }
+    });
+    out
+}
+
+fn encode_ext5_poly_on_level(fp: &FastPrime61, lvl: &CosetLevel61, poly: &[Ext5]) -> Vec<Ext5> {
+    let w = poly.len();
+    let n = 1usize << lvl.k_sub;
+    let tw = precompute_twiddles_61(fp, lvl);
+
+    let limbs: [Vec<u64>; 5] = std::array::from_fn(|limb| {
+        let coeffs: Vec<u64> = poly.iter().map(|e| e[limb]).collect();
+        let coset_chunks: Vec<Vec<u64>> = (0..lvl.t)
+            .into_par_iter()
+            .map(|tt| {
+                let z_t = fp.pow(lvl.z, tt as u64);
+                let (z_i_pows, z_qn_pows) = build_coset_z_pows_61(fp, z_t, n, w);
+                let mut buf = vec![0u64; n];
+                encode_row_on_coset_61(fp, &coeffs, n, &z_i_pows, &z_qn_pows, &tw, &mut buf);
+                buf
+            })
+            .collect();
+        let mut flat = Vec::with_capacity(lvl.npts);
+        for ch in coset_chunks {
+            flat.extend_from_slice(&ch);
+        }
+        flat
+    });
+
+    (0..lvl.npts)
+        .into_par_iter()
+        .map(|j| {
+            [
+                limbs[0][j],
+                limbs[1][j],
+                limbs[2][j],
+                limbs[3][j],
+                limbs[4][j],
+            ]
+        })
+        .collect()
+}
+
+fn encode_level0_column_major_ext5(
+    fp: &FastPrime61,
+    shape: &WhirShape61Ext5,
+    ext: &[u64],
+) -> Vec<u64> {
+    let lvl = &shape.level0;
+    let n_sub = 1usize << lvl.k_sub;
+    let tw = precompute_twiddles_61(fp, lvl);
+    let (r_total, w0, n0) = (shape.r_total, shape.w0, shape.n0);
+
+    let mut cw = vec![0u64; n0 * r_total];
+    cw.par_chunks_mut(n_sub * r_total)
+        .enumerate()
+        .for_each(|(tt, dst_coset)| {
+            let z_t = fp.pow(lvl.z, tt as u64);
+            let (z_i_pows, z_qn_pows) = build_coset_z_pows_61(fp, z_t, n_sub, w0);
+            let mut buf = vec![0u64; n_sub];
+            for r in 0..r_total {
+                let row = &ext[r * w0..(r + 1) * w0];
+                encode_row_on_coset_61(fp, row, n_sub, &z_i_pows, &z_qn_pows, &tw, &mut buf);
+                for i in 0..n_sub {
+                    dst_coset[i * r_total + r] = buf[i];
+                }
+            }
+        });
+    cw
+}
+
+fn stream_level0_fiber_leaves_ext5(
+    fp: &FastPrime61,
+    shape: &WhirShape61Ext5,
+    ext: &[u64],
+    tree_nonce: &[u8; 32],
+    fiber_salts: &[[u8; 32]],
+) -> Vec<Digest400> {
+    let lvl = &shape.level0;
+    let k0 = shape.k_schedule[0];
+    let b0 = 1usize << k0;
+    let n_sub = 1usize << lvl.k_sub;
+    let fibers_per_coset = n_sub >> k0;
+    let (r_total, w0) = (shape.r_total, shape.w0);
+    let tw = precompute_twiddles_61(fp, lvl);
+
+    let coset_leaf_chunks: Vec<Vec<Digest400>> = (0..lvl.t)
+        .into_par_iter()
+        .map(|tt| {
+            let z_t = fp.pow(lvl.z, tt as u64);
+            let (z_i_pows, z_qn_pows) = build_coset_z_pows_61(fp, z_t, n_sub, w0);
+            let mut coset_rows = vec![0u64; r_total * n_sub];
+            let mut buf = vec![0u64; n_sub];
+            for r in 0..r_total {
+                let row = &ext[r * w0..(r + 1) * w0];
+                encode_row_on_coset_61(fp, row, n_sub, &z_i_pows, &z_qn_pows, &tw, &mut buf);
+                coset_rows[r * n_sub..(r + 1) * n_sub].copy_from_slice(&buf);
+            }
+
+            let stride = 1usize << (lvl.k_sub - (k0 as u32));
+            let mut leaves_tt = Vec::with_capacity(fibers_per_coset);
+            let mut fiber_buf = vec![0u64; b0 * r_total];
+            for i_base in 0..fibers_per_coset {
+                let f_idx = tt * fibers_per_coset + i_base;
+                for m in 0..b0 {
+                    let col_in_coset = i_base + m * stride;
+                    let dst_col = &mut fiber_buf[m * r_total..(m + 1) * r_total];
+                    for r in 0..r_total {
+                        dst_col[r] = coset_rows[r * n_sub + col_in_coset];
+                    }
+                }
+                leaves_tt.push(hash_whir_ext5_s0_fiber(
+                    tree_nonce,
+                    f_idx,
+                    &fiber_salts[f_idx],
+                    &fiber_buf,
+                ));
+            }
+            leaves_tt
+        })
+        .collect();
+
+    let mut all_leaves = Vec::with_capacity(lvl.t * fibers_per_coset);
+    for ch in coset_leaf_chunks {
+        all_leaves.extend(ch);
+    }
+    all_leaves
+}
+
+fn stream_level0_selected_columns_ext5(
+    fp: &FastPrime61,
+    shape: &WhirShape61Ext5,
     ext: &[u64],
     js: &[usize],
 ) -> Vec<Vec<u64>> {

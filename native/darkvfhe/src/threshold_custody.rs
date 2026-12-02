@@ -4327,7 +4327,9 @@ fn build_blind_pd_whir_claims(
     // Discharge `D1b` LogUp-GKR terminal evaluations `(z_w, z_tab)` inside the SAME `pd_whir` opening:
     let chunk_cap = match logup_proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => logup_proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            logup_proof.total_lookups.max(2).next_power_of_two()
+        }
     };
     let cols_per_chunk = chunk_cap / n;
     let (wit_zs, z_tab) = extract_logup_points_61(&fp0, logup_proof, fs_ctx)?;
@@ -5040,6 +5042,10 @@ fn write_logup_proof(lu: &LogUpGkrProof, out: &mut Vec<u8>) {
             out.push(1);
             out.push(0);
         }
+        LogUpConfig::MonolithicC5 => {
+            out.push(2);
+            out.push(0);
+        }
     }
     out.extend_from_slice(&(lu.total_lookups as u64).to_le_bytes());
     out.extend_from_slice(&lu.mult_commitment);
@@ -5068,6 +5074,12 @@ fn read_logup_proof(
                 return Err("non-canonical MonolithicC4 arg".into());
             }
             LogUpConfig::MonolithicC4
+        }
+        2 => {
+            if arg != 0 {
+                return Err("non-canonical MonolithicC5 arg".into());
+            }
+            LogUpConfig::MonolithicC5
         }
         _ => return Err("unknown LogUpConfig tag".into()),
     };

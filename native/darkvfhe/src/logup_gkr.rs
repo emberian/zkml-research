@@ -14,10 +14,13 @@
 //!   tree layer via degree-3 `cubicForm` GKR sumchecks (`E(x)*(A(x)*B(x) + C(x)*D(x))`), discharging
 //!   `id(z_tab) = sum_{b=0}^{19} 2^b z_b` in `20` muls and `sel_{[0, M)}(z_w)` in `O(log M)` muls!
 
+use crate::succinct_pcs::{
+    finalize_sha512_400, Digest400, Ext5, Ext5Field, PcsTranscript512, DIGEST400_LEN,
+};
 use crate::FastPrime61;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 pub const TABLE_LOG2: usize = 20;
 pub const TABLE_SIZE: usize = 1 << TABLE_LOG2; // 1,048,576
@@ -28,6 +31,8 @@ pub enum LogUpConfig {
     BatchedC3 { chunk_log2: usize },
     /// Monolithic witness tree with `c = 4` challenges (`>= 128.0` bits up to `M = 2^29`).
     MonolithicC4,
+    /// Monolithic witness tree with `c = 5` challenges (`>= 185.0` bits up to `M = 2^24`).
+    MonolithicC5,
 }
 
 impl LogUpConfig {
@@ -35,6 +40,7 @@ impl LogUpConfig {
         match self {
             LogUpConfig::BatchedC3 { .. } => 3,
             LogUpConfig::MonolithicC4 => 4,
+            LogUpConfig::MonolithicC5 => 5,
         }
     }
 }
@@ -209,6 +215,21 @@ pub fn count_multiplicities_parallel(entries: &[u64]) -> Result<Vec<u64>, String
 /// Build `eq(z, x)` over `{0, 1}^k` in little-endian bit order (`i = sum_{b=0}^{k-1} 2^b x_b`):
 /// variable `z[0]` corresponds to stride `1` (`x_0`), ..., `z[k-1]` to stride `2^{k-1}`.
 fn build_eq_le(fp: &FastPrime61, z: &[u64]) -> Vec<u64> {
+    if z.len() >= 12 {
+        let lo = 10usize;
+        let eq_lo = build_eq_le(fp, &z[..lo]);
+        let eq_hi = build_eq_le(fp, &z[lo..]);
+        let lo_len = 1usize << lo;
+        let mut out = vec![0u64; 1usize << z.len()];
+        out.par_chunks_mut(lo_len)
+            .zip(eq_hi.par_iter())
+            .for_each(|(dst, &eh)| {
+                for (slot, &el) in dst.iter_mut().zip(eq_lo.iter()) {
+                    *slot = fp.mul(eh, el);
+                }
+            });
+        return out;
+    }
     let mut v = vec![1u64];
     for &zk in z.iter().rev() {
         let om = fp.sub(1, zk);
@@ -425,20 +446,37 @@ fn prove_single_tree(
         for ell in 0..c {
             let pl_src = &p_layers[k + 1][ell];
             let ql_src = &q_layers[k + 1][ell];
-            let mut pl = Vec::with_capacity(m_len);
-            let mut pr = Vec::with_capacity(m_len);
-            let mut ql = Vec::with_capacity(m_len);
-            let mut qr = Vec::with_capacity(m_len);
-            for x in 0..m_len {
-                pl.push(pl_src[2 * x]);
-                pr.push(pl_src[2 * x + 1]);
-                ql.push(ql_src[2 * x]);
-                qr.push(ql_src[2 * x + 1]);
+            if m_len >= 8192 {
+                let pl: Vec<u64> = (0..m_len).into_par_iter().map(|x| pl_src[2 * x]).collect();
+                let pr: Vec<u64> = (0..m_len)
+                    .into_par_iter()
+                    .map(|x| pl_src[2 * x + 1])
+                    .collect();
+                let ql: Vec<u64> = (0..m_len).into_par_iter().map(|x| ql_src[2 * x]).collect();
+                let qr: Vec<u64> = (0..m_len)
+                    .into_par_iter()
+                    .map(|x| ql_src[2 * x + 1])
+                    .collect();
+                p_left.push(pl);
+                p_right.push(pr);
+                q_left.push(ql);
+                q_right.push(qr);
+            } else {
+                let mut pl = Vec::with_capacity(m_len);
+                let mut pr = Vec::with_capacity(m_len);
+                let mut ql = Vec::with_capacity(m_len);
+                let mut qr = Vec::with_capacity(m_len);
+                for x in 0..m_len {
+                    pl.push(pl_src[2 * x]);
+                    pr.push(pl_src[2 * x + 1]);
+                    ql.push(ql_src[2 * x]);
+                    qr.push(ql_src[2 * x + 1]);
+                }
+                p_left.push(pl);
+                p_right.push(pr);
+                q_left.push(ql);
+                q_right.push(qr);
             }
-            p_left.push(pl);
-            p_right.push(pr);
-            q_left.push(ql);
-            q_right.push(qr);
         }
 
         let mut sumcheck_rounds = Vec::with_capacity(k);
@@ -783,7 +821,9 @@ pub fn prove_logup_gkr_with_mults(
     // Partition witness entries into chunks:
     let chunk_cap = match config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => lookup_entries.len().max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            lookup_entries.len().max(2).next_power_of_two()
+        }
     };
     let chunks: Vec<&[u64]> = if lookup_entries.is_empty() {
         vec![&[]]
@@ -892,7 +932,9 @@ pub fn verify_logup_gkr(
 
     let chunk_cap = match proof.config {
         LogUpConfig::BatchedC3 { chunk_log2 } => 1usize << chunk_log2,
-        LogUpConfig::MonolithicC4 => proof.total_lookups.max(2).next_power_of_two(),
+        LogUpConfig::MonolithicC4 | LogUpConfig::MonolithicC5 => {
+            proof.total_lookups.max(2).next_power_of_two()
+        }
     };
 
     // 1. Verify all witness fraction trees in parallel and accumulate active count + root rational sums:
@@ -994,6 +1036,910 @@ pub fn verify_logup_gkr(
     Ok(())
 }
 
+// ================================================================================================
+// Quintic `Ext5` (`|F_{p^5}| > 2^{304.99}`) + `Digest400` `D1b` LogUp-GKR (`>= 280`-bit RBR / `>= 140`-bit QROM)
+// ================================================================================================
+
+/// One layer of a quintic `Ext5` GKR fraction-tree proof (`k >= 1` variables -> `k + 1` variables).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GkrLayerExt5Proof {
+    /// Degree-3 sumcheck round polynomials `[k0, k1, k2, k3]` over `Ext5` for each of the `k` variables.
+    pub sumcheck_rounds: Vec<[Ext5; 4]>,
+    /// Terminal child evaluations `[p_l, p_r, q_l, q_r]` over `Ext5`.
+    pub child_evals: [Ext5; 4],
+}
+
+/// Complete quintic `Ext5` GKR proof for one binary fraction tree of depth `depth` (`2^depth` leaves).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FractionTreeExt5Proof {
+    pub depth: usize,
+    pub active_len: usize,
+    /// Root numerator & denominator `[P_0, Q_0]` over `Ext5`.
+    pub root: [Ext5; 2],
+    /// Direct children `[P_L, P_R, Q_L, Q_R]` of the root (`0 -> 1` step) over `Ext5`.
+    pub layer1_vals: [Ext5; 4],
+    /// Degree-3 GKR sumchecks for layers `1 -> 2`, ..., `(depth - 1) -> depth`.
+    pub layers: Vec<GkrLayerExt5Proof>,
+    /// Final multilinear evaluation of the base-field leaf payload at `z_leaf in Ext5^depth`.
+    pub leaf_payload_eval: Ext5,
+}
+
+/// Complete Quintic `Ext5` `D1b` LogUp-GKR + `Digest400` (`SHA-512/400`) Multiplicity Proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogUpExt5Proof {
+    pub total_lookups: usize,
+    pub mult_commitment: Digest400,
+    pub witness_trees: Vec<FractionTreeExt5Proof>,
+    pub table_tree: FractionTreeExt5Proof,
+}
+
+/// Compute 400-bit (`50`-byte `SHA-512/400`) commitment root of `mults[0..2^20]` in parallel.
+pub fn commit_multiplicities_400(mults: &[u64]) -> Digest400 {
+    assert_eq!(mults.len(), TABLE_SIZE);
+    let chunk_hashes: Vec<Digest400> = mults
+        .par_chunks(4096)
+        .enumerate()
+        .map(|(idx, ch)| {
+            let mut h = Sha512::new();
+            h.update(b"PKV3_SUBDOMAIN_M20_512|");
+            h.update((idx as u32).to_le_bytes());
+            for &v in ch {
+                h.update(v.to_le_bytes());
+            }
+            finalize_sha512_400(h)
+        })
+        .collect();
+    let mut root_h = Sha512::new();
+    root_h.update(b"PKV3_ROOT_512|");
+    for ch in &chunk_hashes {
+        root_h.update(ch);
+    }
+    finalize_sha512_400(root_h)
+}
+
+#[inline]
+fn dot_ext5_base_logup(fp: &FastPrime61, eq_ext: &[Ext5], base_slice: &[u64]) -> Ext5 {
+    let len = base_slice.len().min(eq_ext.len());
+    let mut acc = [0u64; 5];
+    for (ce, cb) in eq_ext[..len].chunks(16).zip(base_slice[..len].chunks(16)) {
+        let mut s = [0u128; 5];
+        for (e, &v) in ce.iter().zip(cb.iter()) {
+            if v != 0 {
+                let vu = (v % fp.p) as u128;
+                s[0] += (e[0] as u128) * vu;
+                s[1] += (e[1] as u128) * vu;
+                s[2] += (e[2] as u128) * vu;
+                s[3] += (e[3] as u128) * vu;
+                s[4] += (e[4] as u128) * vu;
+            }
+        }
+        for k in 0..5 {
+            acc[k] = fp.add(acc[k], fp.red128(s[k]));
+        }
+    }
+    acc
+}
+
+/// Evaluate `mle(slice_u64, z)` over `Ext5` (`z in Ext5^d`, zero-padded up to `padded_len = 2^d`) in parallel
+/// without allocating a padded `Ext5` table!
+pub fn eval_mle_le_ext5(ef: &Ext5Field, slice_u64: &[u64], padded_len: usize, z: &[Ext5]) -> Ext5 {
+    assert_eq!(padded_len, 1usize << z.len());
+    let fp = &ef.fp;
+    if z.is_empty() {
+        return ef.from_base(slice_u64.first().copied().unwrap_or(0));
+    }
+    if z.len() <= 13 {
+        let eq = ef.build_eq_le(z);
+        return dot_ext5_base_logup(fp, &eq, slice_u64);
+    }
+    let lo_bits = z.len() / 2;
+    let eq_lo = ef.build_eq_le(&z[..lo_bits]);
+    let eq_hi = ef.build_eq_le(&z[lo_bits..]);
+    let lo_len = 1usize << lo_bits;
+    let active_chunks = slice_u64.len().div_ceil(lo_len);
+    let hi_vals: Vec<Ext5> = (0..active_chunks)
+        .into_par_iter()
+        .map(|ci| {
+            let st = ci * lo_len;
+            let end = (st + lo_len).min(slice_u64.len());
+            dot_ext5_base_logup(fp, &eq_lo, &slice_u64[st..end])
+        })
+        .collect();
+    let mut total = ef.zero();
+    for (ci, &hv) in hi_vals.iter().enumerate() {
+        total = ef.add(total, ef.mul(hv, eq_hi[ci]));
+    }
+    total
+}
+
+/// `O(d)` closed-form verifier evaluation of `sel_{[0, active_len)}(z_0..z_{d-1})` over `Ext5`.
+pub fn eval_prefix_selector_le_ext5(
+    ef: &Ext5Field,
+    active_len: usize,
+    depth: usize,
+    z: &[Ext5],
+) -> Ext5 {
+    assert_eq!(z.len(), depth);
+    if depth == 0 {
+        return if active_len >= 1 { ef.one() } else { ef.zero() };
+    }
+    let full = 1usize << depth;
+    if active_len >= full {
+        return ef.one();
+    }
+    if active_len == 0 {
+        return ef.zero();
+    }
+    let one = ef.one();
+    let mut suf = vec![one; depth + 1];
+    for b in (0..depth).rev() {
+        let bit = (active_len >> b) & 1;
+        let term = if bit == 1 { z[b] } else { ef.sub(one, z[b]) };
+        suf[b] = ef.mul(suf[b + 1], term);
+    }
+    let mut acc = ef.zero();
+    for b in 0..depth {
+        if ((active_len >> b) & 1) == 1 {
+            acc = ef.add(acc, ef.mul(ef.sub(one, z[b]), suf[b + 1]));
+        }
+    }
+    acc
+}
+
+/// `O(20)` closed-form verifier evaluation of `id(z_0..z_{19}) = sum_{b=0}^{19} 2^b z_b` over `Ext5`.
+pub fn eval_table_identity_le_ext5(ef: &Ext5Field, z: &[Ext5]) -> Ext5 {
+    let mut acc = ef.zero();
+    let mut pw2 = 1u64;
+    for &zb in z {
+        acc = ef.add(acc, ef.scale(zb, pw2));
+        pw2 = ef.fp.add(pw2, pw2);
+    }
+    acc
+}
+
+/// Build upper fraction-tree layers `0 ..= depth - 1` directly from base-field `payload_slice`
+/// (`is_table == false` => witness `1 / (alpha - f[i])`; `is_table == true` => table `mults[j] / (alpha - j)`),
+/// saving `1.34 GiB` of leaf layer RAM at `depth = 24`!
+fn build_fraction_tree_upper_ext5(
+    ef: &Ext5Field,
+    alpha: Ext5,
+    payload_slice: &[u64],
+    active: usize,
+    depth: usize,
+    is_table: bool,
+) -> (Vec<Vec<Ext5>>, Vec<Vec<Ext5>>) {
+    assert!(depth >= 1);
+    let fp = &ef.fp;
+    let half_leaf = 1usize << (depth - 1);
+    let two_alpha = ef.add(alpha, alpha);
+    let alpha_sq = ef.mul(alpha, alpha);
+
+    let (p_d1, q_d1): (Vec<Ext5>, Vec<Ext5>) = (0..half_leaf)
+        .into_par_iter()
+        .map(|x| {
+            let i0 = 2 * x;
+            let i1 = i0 + 1;
+            if is_table {
+                let m0 = payload_slice[i0] % fp.p;
+                let m1 = payload_slice[i1] % fp.p;
+                let v0 = i0 as u64;
+                let v1 = i1 as u64;
+                let m_sum = fp.add(m0, m1);
+                let cross = fp.red128(m0 as u128 * v1 as u128 + m1 as u128 * v0 as u128);
+                let p = ef.sub(ef.scale(alpha, m_sum), [cross, 0, 0, 0, 0]);
+                let v_sum = fp.add(v0, v1);
+                let v_prod = fp.mul(v0, v1);
+                let q = ef.add(
+                    ef.sub(alpha_sq, ef.scale(alpha, v_sum)),
+                    [v_prod, 0, 0, 0, 0],
+                );
+                (p, q)
+            } else if i1 < active {
+                let v0 = payload_slice[i0] % fp.p;
+                let v1 = payload_slice[i1] % fp.p;
+                let s = fp.add(v0, v1);
+                let prod = fp.mul(v0, v1);
+                let p = ef.sub(two_alpha, [s, 0, 0, 0, 0]);
+                let q = ef.add(ef.sub(alpha_sq, ef.scale(alpha, s)), [prod, 0, 0, 0, 0]);
+                (p, q)
+            } else if i0 < active {
+                let v0 = payload_slice[i0] % fp.p;
+                (
+                    ef.one(),
+                    [fp.sub(alpha[0], v0), alpha[1], alpha[2], alpha[3], alpha[4]],
+                )
+            } else {
+                (ef.zero(), ef.one())
+            }
+        })
+        .unzip();
+
+    let mut p_upper = vec![Vec::new(); depth];
+    let mut q_upper = vec![Vec::new(); depth];
+    p_upper[depth - 1] = p_d1;
+    q_upper[depth - 1] = q_d1;
+
+    for lvl in (1..depth).rev() {
+        let half = 1usize << (lvl - 1);
+        let pl = &p_upper[lvl];
+        let ql = &q_upper[lvl];
+        let (np, nq): (Vec<Ext5>, Vec<Ext5>) = if half >= 1024 {
+            (0..half)
+                .into_par_iter()
+                .map(|x| {
+                    let (p0, p1) = (pl[2 * x], pl[2 * x + 1]);
+                    let (q0, q1) = (ql[2 * x], ql[2 * x + 1]);
+                    (ef.add(ef.mul(p0, q1), ef.mul(p1, q0)), ef.mul(q0, q1))
+                })
+                .unzip()
+        } else {
+            (0..half)
+                .map(|x| {
+                    let (p0, p1) = (pl[2 * x], pl[2 * x + 1]);
+                    let (q0, q1) = (ql[2 * x], ql[2 * x + 1]);
+                    (ef.add(ef.mul(p0, q1), ef.mul(p1, q0)), ef.mul(q0, q1))
+                })
+                .unzip()
+        };
+        p_upper[lvl - 1] = np;
+        q_upper[lvl - 1] = nq;
+    }
+    (p_upper, q_upper)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_single_tree_ext5(
+    ef: &Ext5Field,
+    alpha: Ext5,
+    tr: &mut PcsTranscript512,
+    p_upper: &[Vec<Ext5>],
+    q_upper: &[Vec<Ext5>],
+    payload_slice: &[u64],
+    active: usize,
+    depth: usize,
+    is_table: bool,
+) -> (FractionTreeExt5Proof, Vec<Ext5>) {
+    let fp = &ef.fp;
+    let leaf_pq = |idx: usize| -> (Ext5, Ext5) {
+        if is_table {
+            let m = payload_slice[idx] % fp.p;
+            (
+                [m, 0, 0, 0, 0],
+                [
+                    fp.sub(alpha[0], idx as u64),
+                    alpha[1],
+                    alpha[2],
+                    alpha[3],
+                    alpha[4],
+                ],
+            )
+        } else if idx < active {
+            let v = payload_slice[idx] % fp.p;
+            (
+                ef.one(),
+                [fp.sub(alpha[0], v), alpha[1], alpha[2], alpha[3], alpha[4]],
+            )
+        } else {
+            (ef.zero(), ef.one())
+        }
+    };
+
+    let root = [p_upper[0][0], q_upper[0][0]];
+    tr.absorb_ext5(&root[0]);
+    tr.absorb_ext5(&root[1]);
+
+    let layer1_vals = if depth == 1 {
+        let (pl, ql) = leaf_pq(0);
+        let (pr, qr) = leaf_pq(1);
+        [pl, pr, ql, qr]
+    } else {
+        [p_upper[1][0], p_upper[1][1], q_upper[1][0], q_upper[1][1]]
+    };
+    for v in &layer1_vals {
+        tr.absorb_ext5(v);
+    }
+    let z0 = tr.squeeze_ext5(ef, 1);
+    let mut z_point = vec![z0];
+    let mut layers_out = Vec::with_capacity(depth.saturating_sub(1));
+
+    let eval_cubic_pair = |e0: Ext5,
+                           e1: Ext5,
+                           a0: Ext5,
+                           a1: Ext5,
+                           b0: Ext5,
+                           b1: Ext5,
+                           c0: Ext5,
+                           c1: Ext5,
+                           d0: Ext5,
+                           d1: Ext5,
+                           lam_p: Ext5,
+                           lam_q: Ext5|
+     -> [Ext5; 4] {
+        let de = ef.sub(e1, e0);
+        let da = ef.sub(a1, a0);
+        let db = ef.sub(b1, b0);
+        let dc = ef.sub(c1, c0);
+        let dd = ef.sub(d1, d0);
+
+        let p_c0 = ef.add(ef.mul(a0, b0), ef.mul(c0, d0));
+        let p_c1 = ef.add(
+            ef.add(ef.mul(a0, db), ef.mul(da, b0)),
+            ef.add(ef.mul(c0, dd), ef.mul(dc, d0)),
+        );
+        let p_c2 = ef.add(ef.mul(da, db), ef.mul(dc, dd));
+
+        let q_c0 = ef.mul(d0, b0);
+        let q_c1 = ef.add(ef.mul(d0, db), ef.mul(dd, b0));
+        let q_c2 = ef.mul(dd, db);
+
+        let s0 = ef.add(ef.mul(lam_p, p_c0), ef.mul(lam_q, q_c0));
+        let s1 = ef.add(ef.mul(lam_p, p_c1), ef.mul(lam_q, q_c1));
+        let s2 = ef.add(ef.mul(lam_p, p_c2), ef.mul(lam_q, q_c2));
+
+        let k0 = ef.mul(e0, s0);
+        let k1 = ef.add(ef.mul(e0, s1), ef.mul(de, s0));
+        let k2 = ef.add(ef.mul(e0, s2), ef.mul(de, s1));
+        let k3 = ef.mul(de, s2);
+        [k0, k1, k2, k3]
+    };
+
+    for k in 1..depth {
+        let m_len = 1usize << k;
+        let lam_p = tr.squeeze_ext5(ef, 100);
+        let lam_q = tr.squeeze_ext5(ef, 200);
+        let mut eq_tbl = ef.build_eq_le(&z_point);
+        let mut sumcheck_rounds = Vec::with_capacity(k);
+        let mut r_vars = Vec::with_capacity(k);
+
+        let (mut p_left, mut p_right, mut q_left, mut q_right, mut cur_len, start_round) =
+            if k + 1 < depth {
+                let pl_src = &p_upper[k + 1];
+                let ql_src = &q_upper[k + 1];
+                if m_len >= 4096 {
+                    let pl: Vec<Ext5> = (0..m_len).into_par_iter().map(|x| pl_src[2 * x]).collect();
+                    let pr: Vec<Ext5> = (0..m_len)
+                        .into_par_iter()
+                        .map(|x| pl_src[2 * x + 1])
+                        .collect();
+                    let ql: Vec<Ext5> = (0..m_len).into_par_iter().map(|x| ql_src[2 * x]).collect();
+                    let qr: Vec<Ext5> = (0..m_len)
+                        .into_par_iter()
+                        .map(|x| ql_src[2 * x + 1])
+                        .collect();
+                    (pl, pr, ql, qr, m_len, 0usize)
+                } else {
+                    let mut pl = Vec::with_capacity(m_len);
+                    let mut pr = Vec::with_capacity(m_len);
+                    let mut ql = Vec::with_capacity(m_len);
+                    let mut qr = Vec::with_capacity(m_len);
+                    for x in 0..m_len {
+                        pl.push(pl_src[2 * x]);
+                        pr.push(pl_src[2 * x + 1]);
+                        ql.push(ql_src[2 * x]);
+                        qr.push(ql_src[2 * x + 1]);
+                    }
+                    (pl, pr, ql, qr, m_len, 0usize)
+                }
+            } else {
+                // Stream Round 0 of bottom layer `k == depth - 1` directly from base-field leaves!
+                let half0 = m_len / 2;
+                let poly0 = if half0 >= 1024 {
+                    (0..half0)
+                        .into_par_iter()
+                        .map(|u| {
+                            let (a0, d0) = leaf_pq(4 * u);
+                            let (c0, b0) = leaf_pq(4 * u + 1);
+                            let (a1, d1) = leaf_pq(4 * u + 2);
+                            let (c1, b1) = leaf_pq(4 * u + 3);
+                            eval_cubic_pair(
+                                eq_tbl[2 * u],
+                                eq_tbl[2 * u + 1],
+                                a0,
+                                a1,
+                                b0,
+                                b1,
+                                c0,
+                                c1,
+                                d0,
+                                d1,
+                                lam_p,
+                                lam_q,
+                            )
+                        })
+                        .reduce(
+                            || [ef.zero(); 4],
+                            |acc, x| {
+                                [
+                                    ef.add(acc[0], x[0]),
+                                    ef.add(acc[1], x[1]),
+                                    ef.add(acc[2], x[2]),
+                                    ef.add(acc[3], x[3]),
+                                ]
+                            },
+                        )
+                } else {
+                    let mut acc = [ef.zero(); 4];
+                    for u in 0..half0 {
+                        let (a0, d0) = leaf_pq(4 * u);
+                        let (c0, b0) = leaf_pq(4 * u + 1);
+                        let (a1, d1) = leaf_pq(4 * u + 2);
+                        let (c1, b1) = leaf_pq(4 * u + 3);
+                        let x = eval_cubic_pair(
+                            eq_tbl[2 * u],
+                            eq_tbl[2 * u + 1],
+                            a0,
+                            a1,
+                            b0,
+                            b1,
+                            c0,
+                            c1,
+                            d0,
+                            d1,
+                            lam_p,
+                            lam_q,
+                        );
+                        for i in 0..4 {
+                            acc[i] = ef.add(acc[i], x[i]);
+                        }
+                    }
+                    acc
+                };
+                for ck in &poly0 {
+                    tr.absorb_ext5(ck);
+                }
+                let r_0 = tr.squeeze_ext5(ef, 1000);
+                sumcheck_rounds.push(poly0);
+                r_vars.push(r_0);
+
+                eq_tbl = if half0 >= 2048 {
+                    (0..half0)
+                        .into_par_iter()
+                        .map(|u| {
+                            ef.add(
+                                eq_tbl[2 * u],
+                                ef.mul(r_0, ef.sub(eq_tbl[2 * u + 1], eq_tbl[2 * u])),
+                            )
+                        })
+                        .collect()
+                } else {
+                    (0..half0)
+                        .map(|u| {
+                            ef.add(
+                                eq_tbl[2 * u],
+                                ef.mul(r_0, ef.sub(eq_tbl[2 * u + 1], eq_tbl[2 * u])),
+                            )
+                        })
+                        .collect()
+                };
+
+                let fold_leaves: Vec<[Ext5; 4]> = (0..half0)
+                    .into_par_iter()
+                    .map(|u| {
+                        let (pl0, ql0) = leaf_pq(4 * u);
+                        let (pr0, qr0) = leaf_pq(4 * u + 1);
+                        let (pl1, ql1) = leaf_pq(4 * u + 2);
+                        let (pr1, qr1) = leaf_pq(4 * u + 3);
+                        [
+                            ef.add(pl0, ef.mul(r_0, ef.sub(pl1, pl0))),
+                            ef.add(pr0, ef.mul(r_0, ef.sub(pr1, pr0))),
+                            ef.add(ql0, ef.mul(r_0, ef.sub(ql1, ql0))),
+                            ef.add(qr0, ef.mul(r_0, ef.sub(qr1, qr0))),
+                        ]
+                    })
+                    .collect();
+                let mut pl = Vec::with_capacity(half0);
+                let mut pr = Vec::with_capacity(half0);
+                let mut ql = Vec::with_capacity(half0);
+                let mut qr = Vec::with_capacity(half0);
+                for [a, b, c, d] in fold_leaves {
+                    pl.push(a);
+                    pr.push(b);
+                    ql.push(c);
+                    qr.push(d);
+                }
+                (pl, pr, ql, qr, half0, 1usize)
+            };
+
+        for round in start_round..k {
+            let half = cur_len / 2;
+            let poly = if half >= 1024 {
+                (0..half)
+                    .into_par_iter()
+                    .map(|u| {
+                        eval_cubic_pair(
+                            eq_tbl[2 * u],
+                            eq_tbl[2 * u + 1],
+                            p_left[2 * u],
+                            p_left[2 * u + 1],
+                            q_right[2 * u],
+                            q_right[2 * u + 1],
+                            p_right[2 * u],
+                            p_right[2 * u + 1],
+                            q_left[2 * u],
+                            q_left[2 * u + 1],
+                            lam_p,
+                            lam_q,
+                        )
+                    })
+                    .reduce(
+                        || [ef.zero(); 4],
+                        |acc, x| {
+                            [
+                                ef.add(acc[0], x[0]),
+                                ef.add(acc[1], x[1]),
+                                ef.add(acc[2], x[2]),
+                                ef.add(acc[3], x[3]),
+                            ]
+                        },
+                    )
+            } else {
+                let mut acc = [ef.zero(); 4];
+                for u in 0..half {
+                    let x = eval_cubic_pair(
+                        eq_tbl[2 * u],
+                        eq_tbl[2 * u + 1],
+                        p_left[2 * u],
+                        p_left[2 * u + 1],
+                        q_right[2 * u],
+                        q_right[2 * u + 1],
+                        p_right[2 * u],
+                        p_right[2 * u + 1],
+                        q_left[2 * u],
+                        q_left[2 * u + 1],
+                        lam_p,
+                        lam_q,
+                    );
+                    for i in 0..4 {
+                        acc[i] = ef.add(acc[i], x[i]);
+                    }
+                }
+                acc
+            };
+            for ck in &poly {
+                tr.absorb_ext5(ck);
+            }
+            let r_i = tr.squeeze_ext5(ef, 1000 + round as u64);
+            sumcheck_rounds.push(poly);
+            r_vars.push(r_i);
+
+            let fold_vec = |v: &mut Vec<Ext5>| {
+                if half >= 2048 {
+                    *v = (0..half)
+                        .into_par_iter()
+                        .map(|u| ef.add(v[2 * u], ef.mul(r_i, ef.sub(v[2 * u + 1], v[2 * u]))))
+                        .collect();
+                } else {
+                    for u in 0..half {
+                        let (f0, f1) = (v[2 * u], v[2 * u + 1]);
+                        v[u] = ef.add(f0, ef.mul(r_i, ef.sub(f1, f0)));
+                    }
+                    v.truncate(half);
+                }
+            };
+            fold_vec(&mut eq_tbl);
+            fold_vec(&mut p_left);
+            fold_vec(&mut p_right);
+            fold_vec(&mut q_left);
+            fold_vec(&mut q_right);
+            cur_len = half;
+        }
+
+        let child_evals = [p_left[0], p_right[0], q_left[0], q_right[0]];
+        for ce in &child_evals {
+            tr.absorb_ext5(ce);
+        }
+        let r_child = tr.squeeze_ext5(ef, 2000 + k as u64);
+        let mut z_next = Vec::with_capacity(k + 1);
+        z_next.push(r_child);
+        z_next.extend_from_slice(&r_vars);
+        z_point = z_next;
+        layers_out.push(GkrLayerExt5Proof {
+            sumcheck_rounds,
+            child_evals,
+        });
+    }
+
+    let padded_len = 1usize << depth;
+    let leaf_payload_eval = eval_mle_le_ext5(ef, payload_slice, padded_len, &z_point);
+    tr.absorb_ext5(&leaf_payload_eval);
+
+    (
+        FractionTreeExt5Proof {
+            depth,
+            active_len: active,
+            root,
+            layer1_vals,
+            layers: layers_out,
+            leaf_payload_eval,
+        },
+        z_point,
+    )
+}
+
+fn verify_single_tree_ext5(
+    ef: &Ext5Field,
+    tr: &mut PcsTranscript512,
+    proof: &FractionTreeExt5Proof,
+) -> Result<(Vec<Ext5>, Ext5, Ext5), String> {
+    let p = ef.fp.p;
+    let check_ext = |e: &Ext5| -> bool { e.iter().all(|&v| v < p) };
+    if !check_ext(&proof.root[0]) || !check_ext(&proof.root[1]) {
+        return Err("Ext5 root residue out of range".into());
+    }
+    if proof.root[1] == [0; 5] {
+        return Err("LogUp-Ext5 root denominator Q_root == 0".into());
+    }
+    tr.absorb_ext5(&proof.root[0]);
+    tr.absorb_ext5(&proof.root[1]);
+
+    if proof.depth == 0 {
+        return Err("FractionTreeExt5Proof depth == 0 unsupported".into());
+    }
+    if proof.layers.len() != proof.depth - 1 {
+        return Err("FractionTreeExt5Proof layer count mismatch".into());
+    }
+    let [pl, pr, ql, qr] = proof.layer1_vals;
+    if !check_ext(&pl) || !check_ext(&pr) || !check_ext(&ql) || !check_ext(&qr) {
+        return Err("Ext5 layer1_vals residue out of range".into());
+    }
+    let want_p = ef.add(ef.mul(pl, qr), ef.mul(pr, ql));
+    let want_q = ef.mul(ql, qr);
+    if want_p != proof.root[0] || want_q != proof.root[1] {
+        return Err("Ext5 GKR root 0->1 fraction check failed".into());
+    }
+    for v in &proof.layer1_vals {
+        tr.absorb_ext5(v);
+    }
+    let z0 = tr.squeeze_ext5(ef, 1);
+    let mut z_point = vec![z0];
+    let mut cur_p = ef.add(pl, ef.mul(z0, ef.sub(pr, pl)));
+    let mut cur_q = ef.add(ql, ef.mul(z0, ef.sub(qr, ql)));
+
+    for (idx, layer) in proof.layers.iter().enumerate() {
+        let k = idx + 1;
+        if layer.sumcheck_rounds.len() != k {
+            return Err(format!("Ext5 GKR layer {k} round count mismatch"));
+        }
+        let lam_p = tr.squeeze_ext5(ef, 100);
+        let lam_q = tr.squeeze_ext5(ef, 200);
+        let mut running_claim = ef.add(ef.mul(lam_p, cur_p), ef.mul(lam_q, cur_q));
+        let mut r_vars = Vec::with_capacity(k);
+
+        for (round, poly) in layer.sumcheck_rounds.iter().enumerate() {
+            if poly.iter().any(|c| !check_ext(c)) {
+                return Err("Ext5 sumcheck coeff out of range".into());
+            }
+            let g0 = poly[0];
+            let g1 = ef.add(ef.add(poly[0], poly[1]), ef.add(poly[2], poly[3]));
+            if ef.add(g0, g1) != running_claim {
+                return Err(format!(
+                    "Ext5 GKR sumcheck round {round} at layer {k} failed g(0)+g(1)==claim"
+                ));
+            }
+            for ck in poly {
+                tr.absorb_ext5(ck);
+            }
+            let r_i = tr.squeeze_ext5(ef, 1000 + round as u64);
+            r_vars.push(r_i);
+            let mut ev = poly[3];
+            ev = ef.add(poly[2], ef.mul(r_i, ev));
+            ev = ef.add(poly[1], ef.mul(r_i, ev));
+            ev = ef.add(poly[0], ef.mul(r_i, ev));
+            running_claim = ev;
+        }
+
+        let mut eq_zr = ef.one();
+        let one = ef.one();
+        for (&zb, &rb) in z_point.iter().zip(r_vars.iter()) {
+            let t0 = ef.mul(ef.sub(one, zb), ef.sub(one, rb));
+            let t1 = ef.mul(zb, rb);
+            eq_zr = ef.mul(eq_zr, ef.add(t0, t1));
+        }
+
+        let [cpl, cpr, cql, cqr] = layer.child_evals;
+        if !check_ext(&cpl) || !check_ext(&cpr) || !check_ext(&cql) || !check_ext(&cqr) {
+            return Err("Ext5 child_evals out of range".into());
+        }
+        let p_term = ef.add(ef.mul(cpl, cqr), ef.mul(cpr, cql));
+        let q_term = ef.mul(cql, cqr);
+        let inner_sum = ef.add(ef.mul(lam_p, p_term), ef.mul(lam_q, q_term));
+        for ce in &layer.child_evals {
+            tr.absorb_ext5(ce);
+        }
+        if running_claim != ef.mul(eq_zr, inner_sum) {
+            return Err(format!("Ext5 GKR layer {k} factored terminal check failed"));
+        }
+
+        let r_child = tr.squeeze_ext5(ef, 2000 + k as u64);
+        cur_p = ef.add(cpl, ef.mul(r_child, ef.sub(cpr, cpl)));
+        cur_q = ef.add(cql, ef.mul(r_child, ef.sub(cqr, cql)));
+        let mut z_next = Vec::with_capacity(k + 1);
+        z_next.push(r_child);
+        z_next.extend_from_slice(&r_vars);
+        z_point = z_next;
+    }
+
+    if !check_ext(&proof.leaf_payload_eval) {
+        return Err("Ext5 leaf_payload_eval out of range".into());
+    }
+    tr.absorb_ext5(&proof.leaf_payload_eval);
+    Ok((z_point, cur_p, cur_q))
+}
+
+#[inline]
+fn squeeze_non_base_alpha_ext5(ef: &Ext5Field, tr: &mut PcsTranscript512) -> Ext5 {
+    let mut alpha = tr.squeeze_ext5(ef, 0);
+    if alpha[1] == 0 && alpha[2] == 0 && alpha[3] == 0 && alpha[4] == 0 {
+        alpha[1] = 1;
+    }
+    alpha
+}
+
+pub fn prove_logup_gkr_ext5(
+    ef: &Ext5Field,
+    lookup_entries: &[u64],
+    context_digest: &Digest400,
+) -> Result<(LogUpExt5Proof, Vec<u64>), String> {
+    let mults = count_multiplicities_parallel(lookup_entries)?;
+    let prf = prove_logup_gkr_ext5_with_mults(ef, lookup_entries, &mults, context_digest);
+    Ok((prf, mults))
+}
+
+pub fn prove_logup_gkr_ext5_with_mults(
+    ef: &Ext5Field,
+    lookup_entries: &[u64],
+    mults: &[u64],
+    context_digest: &Digest400,
+) -> LogUpExt5Proof {
+    assert_eq!(mults.len(), TABLE_SIZE);
+    let mult_commitment = commit_multiplicities_400(mults);
+    let mut tr = PcsTranscript512::new(
+        "LOGUP_EXT5_RANGE20_V3",
+        ef.fp.p,
+        &mult_commitment,
+        context_digest,
+    );
+    tr.absorb_u64s(&[lookup_entries.len() as u64]);
+    let alpha = squeeze_non_base_alpha_ext5(ef, &mut tr);
+
+    let active = lookup_entries.len();
+    let padded_len = active.max(2).next_power_of_two();
+    let depth = padded_len.trailing_zeros() as usize;
+    let (wit_p, wit_q) =
+        build_fraction_tree_upper_ext5(ef, alpha, lookup_entries, active, depth, false);
+    let mut wit_tr = tr.fork_sub("WIT_TREE_EXT5", 0);
+    let (wit_prf, _) = prove_single_tree_ext5(
+        ef,
+        alpha,
+        &mut wit_tr,
+        &wit_p,
+        &wit_q,
+        lookup_entries,
+        active,
+        depth,
+        false,
+    );
+    drop(wit_p);
+    drop(wit_q);
+
+    let (tab_p, tab_q) =
+        build_fraction_tree_upper_ext5(ef, alpha, mults, TABLE_SIZE, TABLE_LOG2, true);
+    let mut tab_tr = tr.fork_sub("TAB_TREE_EXT5", 0);
+    let (table_tree, _) = prove_single_tree_ext5(
+        ef,
+        alpha,
+        &mut tab_tr,
+        &tab_p,
+        &tab_q,
+        mults,
+        TABLE_SIZE,
+        TABLE_LOG2,
+        true,
+    );
+
+    LogUpExt5Proof {
+        total_lookups: lookup_entries.len(),
+        mult_commitment,
+        witness_trees: vec![wit_prf],
+        table_tree,
+    }
+}
+
+/// Verify a Quintic `Ext5` `D1b` LogUp-GKR proof (`>= 280`-bit RBR / `>= 140`-bit `[CDHZ25]` QROM),
+/// returning `(wit_terminal_points, tab_terminal_point)` over `Ext5`!
+pub fn verify_logup_gkr_ext5(
+    ef: &Ext5Field,
+    proof: &LogUpExt5Proof,
+    context_digest: &Digest400,
+    witness_and_mults: Option<(&[u64], &[u64])>,
+) -> Result<(Vec<Vec<Ext5>>, Vec<Ext5>), String> {
+    let _ = DIGEST400_LEN;
+    if let Some((entries, mults)) = witness_and_mults {
+        if entries.len() != proof.total_lookups {
+            return Err("LogUpExt5 total_lookups mismatch".into());
+        }
+        if mults.len() != TABLE_SIZE {
+            return Err("LogUpExt5 mults len != 2^20".into());
+        }
+        if commit_multiplicities_400(mults) != proof.mult_commitment {
+            return Err("LogUpExt5 Digest400 multiplicity commitment mismatch".into());
+        }
+    }
+    if proof.witness_trees.len() != 1 {
+        return Err("LogUpExt5 expects monolithic single witness tree".into());
+    }
+
+    let mut tr = PcsTranscript512::new(
+        "LOGUP_EXT5_RANGE20_V3",
+        ef.fp.p,
+        &proof.mult_commitment,
+        context_digest,
+    );
+    tr.absorb_u64s(&[proof.total_lookups as u64]);
+    let alpha = squeeze_non_base_alpha_ext5(ef, &mut tr);
+
+    let w_prf = &proof.witness_trees[0];
+    let want_depth = proof
+        .total_lookups
+        .max(2)
+        .next_power_of_two()
+        .trailing_zeros() as usize;
+    if w_prf.active_len != proof.total_lookups || w_prf.depth != want_depth {
+        return Err("LogUpExt5 witness tree active_len/depth mismatch".into());
+    }
+    let mut wit_tr = tr.fork_sub("WIT_TREE_EXT5", 0);
+    let (z_w, p_claim, q_claim) = verify_single_tree_ext5(ef, &mut wit_tr, w_prf)?;
+    let sel_ev = eval_prefix_selector_le_ext5(ef, w_prf.active_len, w_prf.depth, &z_w);
+    if p_claim != sel_ev {
+        return Err("LogUpExt5 witness leaf P != sel_MLE".into());
+    }
+    let one = ef.one();
+    let want_q = ef.sub(
+        ef.add(ef.mul(ef.sub(alpha, one), sel_ev), one),
+        w_prf.leaf_payload_eval,
+    );
+    if q_claim != want_q {
+        return Err("LogUpExt5 witness leaf Q != (alpha-1)*sel + 1 - f_MLE".into());
+    }
+    let wit_frac = ef.mul(w_prf.root[0], ef.inv(w_prf.root[1]));
+
+    if let Some((entries, _)) = witness_and_mults {
+        let actual_f = eval_mle_le_ext5(ef, entries, 1usize << w_prf.depth, &z_w);
+        if actual_f != w_prf.leaf_payload_eval {
+            return Err("LogUpExt5 witness MLE mismatch".into());
+        }
+    }
+
+    if proof.table_tree.depth != TABLE_LOG2 || proof.table_tree.active_len != TABLE_SIZE {
+        return Err("LogUpExt5 table tree depth/size != 2^20".into());
+    }
+    let mut tab_tr = tr.fork_sub("TAB_TREE_EXT5", 0);
+    let (z_tab, tab_p, tab_q) = verify_single_tree_ext5(ef, &mut tab_tr, &proof.table_tree)?;
+    let id_ev = eval_table_identity_le_ext5(ef, &z_tab);
+    if tab_p != proof.table_tree.leaf_payload_eval {
+        return Err("LogUpExt5 table leaf P != m(z_tab)".into());
+    }
+    if tab_q != ef.sub(alpha, id_ev) {
+        return Err("LogUpExt5 table leaf Q != alpha - id(z_tab)".into());
+    }
+    let tab_frac = ef.mul(proof.table_tree.root[0], ef.inv(proof.table_tree.root[1]));
+    if wit_frac != tab_frac {
+        return Err(
+            "LogUpExt5 rational multiset balance failed (out-of-range digit or forged multiplicity!)"
+                .into(),
+        );
+    }
+
+    if let Some((_, mults)) = witness_and_mults {
+        let actual_m = eval_mle_le_ext5(ef, mults, TABLE_SIZE, &z_tab);
+        if actual_m != proof.table_tree.leaf_payload_eval {
+            return Err("LogUpExt5 table MLE mismatch".into());
+        }
+    }
+
+    Ok((vec![z_w], z_tab))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1959,7 @@ mod tests {
         for cfg in [
             LogUpConfig::BatchedC3 { chunk_log2: 15 },
             LogUpConfig::MonolithicC4,
+            LogUpConfig::MonolithicC5,
         ] {
             let (prf, mults) = prove_logup_gkr(fp, &entries, cfg, &ctx).expect("honest prove");
             verify_logup_gkr(fp, &prf, &ctx, Some((&entries, &mults))).expect("honest full verify");
@@ -1032,5 +1979,18 @@ mod tests {
                 "succinct D1b LogUp-GKR must reject out-of-range digit 2^20 at root balance!"
             );
         }
+
+        // Also test Quintic `Ext5` + `Digest400` LogUp-GKR (`>= 280`-bit RBR / `>= 140`-bit QROM):
+        let ef5 = Ext5Field::new(*fp);
+        let ctx400 = [0x5Au8; DIGEST400_LEN];
+        let (prf5, mults5) = prove_logup_gkr_ext5(&ef5, &entries, &ctx400).expect("Ext5 prove");
+        verify_logup_gkr_ext5(&ef5, &prf5, &ctx400, Some((&entries, &mults5)))
+            .expect("Ext5 full verify");
+        verify_logup_gkr_ext5(&ef5, &prf5, &ctx400, None).expect("Ext5 succinct verify");
+
+        let mut bad_entries5 = entries;
+        bad_entries5[10] = TABLE_SIZE as u64;
+        let bad_prf5 = prove_logup_gkr_ext5_with_mults(&ef5, &bad_entries5, &mults5, &ctx400);
+        assert!(verify_logup_gkr_ext5(&ef5, &bad_prf5, &ctx400, None).is_err());
     }
 }

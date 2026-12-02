@@ -49,6 +49,7 @@ use darkstep::arith::{addmod, from_i64, mulmod, submod};
 use darkstep::bfv::Ct;
 use darkstep::rns::Rns;
 use num_bigint::BigUint;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -284,6 +285,38 @@ pub struct PdSuccinctProof {
     pub pd_pcs_opening: SuccinctPcsOpeningProof,
 }
 
+/// Number of independent witness-bound evaluation challenges per prime `q in Qp` in `PdBatchSuccinctProof`:
+/// `((2N - 2) / q_k)^6 < (16382 / 2^61)^6 = 2^{-282.00}` (`>= 282`-bit RBR / `>= 141`-bit QROM!).
+pub const R_PD_BATCH_REPS: usize = 6;
+
+/// Folded/Batched Succinct Zero-Knowledge `R_PD` Partial-Decryption Proof across `M >= 1` ciphertexts:
+/// - Commits all `M` smudging noise vectors (`6 * M` `w=20` cols), all `M` quotient triples (`12 * M` `w=20` cols),
+///   and ONE shared `2^20` lookup multiplicity table inside ONE `CommittedMatrixPcs` (`pd_pcs_root`);
+/// - Proves `[0, 2^20)` range membership across all `19 * M * N` digits via ONE shared `LogUpGkrProof`
+///   (`LogUpConfig::MonolithicC5`);
+/// - Opens custodian `party_id`'s pinned `key_pcs_root` ONCE across the entire `M`-batch, checking the
+///   3-prime `R_PD` polynomial identity for every ciphertext at `R_PD_BATCH_REPS = 6` witness-bound points!
+#[derive(Clone, Debug)]
+pub struct PdBatchSuccinctProof {
+    pub party_id: usize,
+    pub batch_len: usize,
+    pub partial_rns_batch: Vec<Vec<u64>>,
+    pub pd_pcs_root: [u8; 32],
+    pub shape_mr: u8,
+    pub shape_mc: u8,
+    pub t_cols: u16,
+    pub blow: u8,
+    pub key_evals: [[[u64; 2]; 3]; R_PD_BATCH_REPS],
+    pub key_p12_subsums: [[[[u64; 3]; 2]; 2]; R_PD_BATCH_REPS],
+    pub key_pcs_opening: SuccinctPcsOpeningProof,
+    pub e_shifted_p0: Vec<[u64; R_PD_BATCH_REPS]>,
+    pub e_shifted_p12_subsums: Vec<[[[u64; 3]; 2]; R_PD_BATCH_REPS]>,
+    pub k_p0: Vec<[u64; R_PD_BATCH_REPS]>,
+    pub k_p12_subsums: Vec<[[[u64; 3]; 2]; R_PD_BATCH_REPS]>,
+    pub logup_proof: LogUpGkrProof,
+    pub pd_pcs_opening: SuccinctPcsOpeningProof,
+}
+
 /// One of the 3 non-colluding `CustodianParty` instances (`party_id in 0..3`).
 /// Holds ONLY its additive secret share `s_i` (`sum s_i = s`, zero party holds `s`!),
 /// bounded `s2_i` (`sum s2_i = s^2`), private SPDZ MAC key share `alpha_i` (`sum alpha_i = alpha`),
@@ -295,6 +328,11 @@ pub struct CustodianParty {
     s_share: Vec<i64>,
     /// Private quadratic key share `s2_i` (`|s2_i| < 2^25`, NEVER leaves `CustodianParty`!).
     s2_share: Vec<i64>,
+    /// Precomputed negacyclic & cyclic NTTs of `(s_share, s2_share)` across `Qp[0..3]` (zero redundant key NTTs!).
+    s1_neg_ntt: [Vec<u64>; 3],
+    s2_neg_ntt: [Vec<u64>; 3],
+    s1_cyc_ntt: [Vec<u64>; 3],
+    s2_cyc_ntt: [Vec<u64>; 3],
     /// Public long-term PCS commitment to shifted `(s_i + 1, s2_i + 2^25)` (`3` `w=20` cols: 1 for `s_i+1`, 2 for `s2_i+2^25`).
     pub key_pcs_root: [u8; 32],
     pub key_pcs_shape: PcsShape,
@@ -313,6 +351,30 @@ pub struct CustodianParty {
 }
 
 pub const S2_SHIFT: i64 = 1i64 << 25;
+
+impl Drop for CustodianParty {
+    fn drop(&mut self) {
+        for slot in &mut self.s_share {
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        for slot in &mut self.s2_share {
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        for arr in [
+            &mut self.s1_neg_ntt,
+            &mut self.s2_neg_ntt,
+            &mut self.s1_cyc_ntt,
+            &mut self.s2_cyc_ntt,
+        ] {
+            for poly in arr {
+                for slot in poly {
+                    unsafe { std::ptr::write_volatile(slot, 0) };
+                }
+            }
+        }
+        unsafe { std::ptr::write_volatile(&mut self.alpha_share, 0) };
+    }
+}
 
 impl CustodianParty {
     /// Register a publicly checkable genesis or SPDZ-MAC-checked `S2E` ciphertext handle.
@@ -489,31 +551,9 @@ impl CustodianParty {
         let log_n = n.trailing_zeros() as usize;
         let fp0 = params.fp[0];
 
-        // 1. Lift centered `c1', c2'` across `Qp` (`0..3`) and compute exact `s_i * c1' + s2_i * c2'`
-        //    plus exact per-prime ring quotients `k_q` (`deg < N - 1`) in `O(N log N)` via Negacyclic + Cyclic NTT!
-        //    Wait: `s_i * c1' + s2_i * c2'` over `Z[X]/(X^N + 1)` has max coeff `<= N * Q/2 * (1 + 2^25) < 2^222`,
-        //    which fits with >260 bits to spare inside our 8-prime `(Qp union Bp)` basis (`~2^488`)!!
-        let mut c1_8 = vec![0u64; 8 * n];
-        let mut c2_8 = vec![0u64; 8 * n];
-        for j in 0..n {
-            let (r1, _) = crate::bigint::lift_q_to_8limbs_and_u(
-                params,
-                ctm.c1[j],
-                ctm.c1[n + j],
-                ctm.c1[2 * n + j],
-            );
-            let (r2, _) = crate::bigint::lift_q_to_8limbs_and_u(
-                params,
-                ctm.c2[j],
-                ctm.c2[n + j],
-                ctm.c2[2 * n + j],
-            );
-            for l in 0..8 {
-                c1_8[l * n + j] = r1[l];
-                c2_8[l * n + j] = r2[l];
-            }
-        }
-
+        // 1. Compute exact `s_i * c1' + s2_i * c2'` plus per-prime ring quotients `k_q` (`deg < N - 1`)
+        //    in `O(N log N)` using precomputed custodian key NTTs (`s1_neg_ntt..s2_cyc_ntt`)!
+        let c2_zero = ctm.c2.iter().all(|&v| v == 0);
         let mut partial_rns = vec![0u64; 3 * n];
         let mut k_qp: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0u64; n - 1]);
 
@@ -522,47 +562,46 @@ impl CustodianParty {
             let qk = fpk.p;
             let inv2 = engine.inv2_mod_p[k_idx];
 
-            let mut s1_neg: Vec<u64> = self.s_share.iter().map(|&x| from_i64(x, qk)).collect();
-            let mut s1_cyc = s1_neg.clone();
-            let mut s2_neg: Vec<u64> = self.s2_share.iter().map(|&x| from_i64(x, qk)).collect();
-            let mut s2_cyc = s2_neg.clone();
-
-            let mut u1_neg = c1_8[k_idx * n..(k_idx + 1) * n].to_vec();
+            let mut u1_neg = ctm.c1[k_idx * n..(k_idx + 1) * n].to_vec();
             let mut u1_cyc = u1_neg.clone();
-            let mut u2_neg = c2_8[k_idx * n..(k_idx + 1) * n].to_vec();
-            let mut u2_cyc = u2_neg.clone();
-
-            engine.neg_ntts[k_idx].forward(&mut s1_neg);
-            engine.neg_ntts[k_idx].forward(&mut s2_neg);
             engine.neg_ntts[k_idx].forward(&mut u1_neg);
-            engine.neg_ntts[k_idx].forward(&mut u2_neg);
-
-            engine.cyc_ntts[k_idx].forward(&mut s1_cyc);
-            engine.cyc_ntts[k_idx].forward(&mut s2_cyc);
             engine.cyc_ntts[k_idx].forward(&mut u1_cyc);
-            engine.cyc_ntts[k_idx].forward(&mut u2_cyc);
 
-            let mut d_neg: Vec<u64> = (0..n)
-                .map(|j| {
-                    fpk.red128(
-                        s1_neg[j] as u128 * u1_neg[j] as u128
-                            + s2_neg[j] as u128 * u2_neg[j] as u128,
-                    )
-                })
-                .collect();
-            let mut d_cyc: Vec<u64> = (0..n)
-                .map(|j| {
-                    fpk.red128(
-                        s1_cyc[j] as u128 * u1_cyc[j] as u128
-                            + s2_cyc[j] as u128 * u2_cyc[j] as u128,
-                    )
-                })
-                .collect();
+            let (mut d_neg, mut d_cyc) = if c2_zero {
+                let dn: Vec<u64> = (0..n)
+                    .map(|j| fpk.mul(self.s1_neg_ntt[k_idx][j], u1_neg[j]))
+                    .collect();
+                let dc: Vec<u64> = (0..n)
+                    .map(|j| fpk.mul(self.s1_cyc_ntt[k_idx][j], u1_cyc[j]))
+                    .collect();
+                (dn, dc)
+            } else {
+                let mut u2_neg = ctm.c2[k_idx * n..(k_idx + 1) * n].to_vec();
+                let mut u2_cyc = u2_neg.clone();
+                engine.neg_ntts[k_idx].forward(&mut u2_neg);
+                engine.cyc_ntts[k_idx].forward(&mut u2_cyc);
+                let dn: Vec<u64> = (0..n)
+                    .map(|j| {
+                        fpk.red128(
+                            self.s1_neg_ntt[k_idx][j] as u128 * u1_neg[j] as u128
+                                + self.s2_neg_ntt[k_idx][j] as u128 * u2_neg[j] as u128,
+                        )
+                    })
+                    .collect();
+                let dc: Vec<u64> = (0..n)
+                    .map(|j| {
+                        fpk.red128(
+                            self.s1_cyc_ntt[k_idx][j] as u128 * u1_cyc[j] as u128
+                                + self.s2_cyc_ntt[k_idx][j] as u128 * u2_cyc[j] as u128,
+                        )
+                    })
+                    .collect();
+                (dn, dc)
+            };
             engine.neg_ntts[k_idx].inverse(&mut d_neg);
             engine.cyc_ntts[k_idx].inverse(&mut d_cyc);
 
             for j in 0..(n - 1) {
-                // P(X) = d_neg(X) + (X^N + 1) * k_q(X), so k_q = (d_cyc - d_neg) / 2 mod qk!
                 k_qp[k_idx][j] = fpk.mul(fpk.sub(d_cyc[j], d_neg[j]), inv2);
             }
             for j in 0..n {
@@ -822,6 +861,836 @@ impl CustodianParty {
             pd_pcs_opening,
         })
     }
+
+    /// **Batched `C8`-Gated Smudged Partial Decryption + Folded ZK `PdBatchSuccinctProof`**:
+    /// - Enforces hard `C8` verification on **EVERY** handle in `designated_handles[0..M]` BEFORE touching
+    ///   `self.s_share`, `self.s2_share`, or advancing `self.rng` (`0` bits of decryption-oracle leakage if
+    ///   even 1 ciphertext out of `M` is unverified or tampered!);
+    /// - Executes all `M` RNS-NTT partial decryptions in `rayon` parallel using cached `s1_neg_ntt..s2_cyc_ntt`;
+    /// - Emits ONE `pd_batch_pcs`, ONE shared `D1b` `LogUpGkrProof` (`MonolithicC5`), and ONE `key_pcs` opening!
+    pub fn partial_decrypt_ct3_batch_checked(
+        &mut self,
+        engine: &HoistedEngine,
+        designated_handles: &[[u8; 32]],
+        cts_designated: &[Ct3],
+        ct_masks_r: &[Ct],
+        tag: &str,
+    ) -> Result<PdBatchSuccinctProof, String> {
+        let m_cnt = cts_designated.len();
+        if m_cnt == 0 || designated_handles.len() != m_cnt || ct_masks_r.len() != m_cnt {
+            return Err("C8 ABORT: batch partial decrypt count mismatch or empty batch".into());
+        }
+        let n = self.params.n;
+        for idx in 0..m_cnt {
+            if !self.verified_handles.contains(&designated_handles[idx]) {
+                return Err(format!(
+                    "C8 ABORT (party {}): refused batch partial decryption on unverified ciphertext handle at idx {idx} for `{tag}` (zero decryption-oracle leakage!)",
+                    self.party_id
+                ));
+            }
+            let ct = &cts_designated[idx];
+            if ct.c0.len() != 3 * n || ct.c1.len() != 3 * n || ct.c2.len() != 3 * n {
+                return Err("C8 ABORT: malformed Ct3 polynomial length in batch".into());
+            }
+            for k in 0..3 {
+                let qk = self.params.qp[k];
+                if ct.c0[k * n..(k + 1) * n].iter().any(|&v| v >= qk)
+                    || ct.c1[k * n..(k + 1) * n].iter().any(|&v| v >= qk)
+                    || ct.c2[k * n..(k + 1) * n].iter().any(|&v| v >= qk)
+                {
+                    return Err("C8 ABORT: non-canonical Ct3 residue in batch".into());
+                }
+            }
+            if ct3_handle(ct) != designated_handles[idx] {
+                return Err(format!(
+                    "C8 ABORT (party {}): ciphertext payload at idx {idx} does not match designated handle",
+                    self.party_id
+                ));
+            }
+        }
+
+        let smudge_batch_seed = self.rng.next_block();
+        let pcs_seed = self.rng.next_block();
+        self.prove_r_pd_batch_internal(
+            engine,
+            cts_designated,
+            ct_masks_r,
+            &smudge_batch_seed,
+            &pcs_seed,
+            tag,
+        )
+    }
+
+    fn prove_r_pd_batch_internal(
+        &self,
+        engine: &HoistedEngine,
+        cts_designated: &[Ct3],
+        ct_masks_r: &[Ct],
+        smudge_batch_seed: &[u8; 32],
+        pcs_seed: &[u8; 32],
+        tag: &str,
+    ) -> Result<PdBatchSuccinctProof, String> {
+        let params = &self.params;
+        let n = params.n;
+        let log_n = n.trailing_zeros() as usize;
+        let fp0 = params.fp[0];
+        let m_cnt = cts_designated.len();
+        let e_bound = self.smudge_bound;
+        let span = 2 * e_bound + 1;
+        let max_mult = (u128::MAX / span) * span;
+        let top_lim = 1u64 << self.smudge_top_bits;
+        let top_shift_off = ((1u64 << 20) - (1u64 << self.smudge_top_bits)) % fp0.p;
+
+        // 1. Parallel RNS-NTT partial decryptions + smudging + digit slicing across `0..m_cnt`:
+        type PerCtPdWitness = (Vec<u64>, [u8; 32], Vec<u64>, Vec<u64>);
+        let per_ct: Vec<Result<PerCtPdWitness, String>> = (0..m_cnt)
+            .into_par_iter()
+            .map(|idx| {
+                let mut sh = Sha256::new();
+                sh.update(b"PD_BATCH_SMUDGE_V2|");
+                sh.update(smudge_batch_seed);
+                sh.update((self.party_id as u32).to_le_bytes());
+                sh.update((idx as u64).to_le_bytes());
+                let mut sub_rng = PcsRng::from_seed(sh.finalize().into());
+
+                let mut e_vec = Vec::with_capacity(n);
+                while e_vec.len() < n {
+                    let blk = sub_rng.next_block();
+                    for &ch in blk.as_chunks::<16>().0 {
+                        if e_vec.len() == n {
+                            break;
+                        }
+                        let u = u128::from_le_bytes(ch);
+                        if u < max_mult {
+                            let v = (u % span) as i128 - (e_bound as i128);
+                            e_vec.push(v);
+                        }
+                    }
+                }
+
+                let ctm = subtract_ct2_from_ct3(params, &cts_designated[idx], &ct_masks_r[idx]);
+                let ctm_h = ct3_handle(&ctm);
+                let c2_zero = ctm.c2.iter().all(|&v| v == 0);
+
+                let mut partial_rns = vec![0u64; 3 * n];
+                let mut k_qp: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0u64; n - 1]);
+
+                for k_idx in 0..3 {
+                    let fpk = &params.fp[k_idx];
+                    let qk = fpk.p;
+                    let inv2 = engine.inv2_mod_p[k_idx];
+
+                    let mut u1_neg = ctm.c1[k_idx * n..(k_idx + 1) * n].to_vec();
+                    let mut u1_cyc = u1_neg.clone();
+                    engine.neg_ntts[k_idx].forward(&mut u1_neg);
+                    engine.cyc_ntts[k_idx].forward(&mut u1_cyc);
+
+                    let (mut d_neg, mut d_cyc) = if c2_zero {
+                        let dn: Vec<u64> = (0..n)
+                            .map(|j| fpk.mul(self.s1_neg_ntt[k_idx][j], u1_neg[j]))
+                            .collect();
+                        let dc: Vec<u64> = (0..n)
+                            .map(|j| fpk.mul(self.s1_cyc_ntt[k_idx][j], u1_cyc[j]))
+                            .collect();
+                        (dn, dc)
+                    } else {
+                        let mut u2_neg = ctm.c2[k_idx * n..(k_idx + 1) * n].to_vec();
+                        let mut u2_cyc = u2_neg.clone();
+                        engine.neg_ntts[k_idx].forward(&mut u2_neg);
+                        engine.cyc_ntts[k_idx].forward(&mut u2_cyc);
+                        let dn: Vec<u64> = (0..n)
+                            .map(|j| {
+                                fpk.red128(
+                                    self.s1_neg_ntt[k_idx][j] as u128 * u1_neg[j] as u128
+                                        + self.s2_neg_ntt[k_idx][j] as u128 * u2_neg[j] as u128,
+                                )
+                            })
+                            .collect();
+                        let dc: Vec<u64> = (0..n)
+                            .map(|j| {
+                                fpk.red128(
+                                    self.s1_cyc_ntt[k_idx][j] as u128 * u1_cyc[j] as u128
+                                        + self.s2_cyc_ntt[k_idx][j] as u128 * u2_cyc[j] as u128,
+                                )
+                            })
+                            .collect();
+                        (dn, dc)
+                    };
+                    engine.neg_ntts[k_idx].inverse(&mut d_neg);
+                    engine.cyc_ntts[k_idx].inverse(&mut d_cyc);
+
+                    for j in 0..(n - 1) {
+                        k_qp[k_idx][j] = fpk.mul(fpk.sub(d_cyc[j], d_neg[j]), inv2);
+                    }
+                    for j in 0..n {
+                        let ej_mod = i128_mod_u64(e_vec[j], qk);
+                        partial_rns[k_idx * n + j] = fpk.add(d_neg[j], ej_mod);
+                    }
+                }
+
+                let mut ct_slots = vec![0u64; 18 * n];
+                for j in 0..n {
+                    let es = (e_vec[j] + (e_bound as i128)) as u128;
+                    for m in 0..5 {
+                        ct_slots[m * n + j] = ((es >> (20 * m)) & ((1 << 20) - 1)) as u64;
+                    }
+                    let top = (es >> 100) as u64;
+                    if top >= top_lim {
+                        return Err("smudging term out of range (|e_i| > E)".into());
+                    }
+                    ct_slots[5 * n + j] = top;
+                }
+                for (k_idx, k_poly) in k_qp.iter().enumerate() {
+                    let base = 6 + k_idx * 4;
+                    for j in 0..(n - 1) {
+                        let v = k_poly[j];
+                        ct_slots[base * n + j] = v & ((1 << 20) - 1);
+                        ct_slots[(base + 1) * n + j] = (v >> 20) & ((1 << 20) - 1);
+                        ct_slots[(base + 2) * n + j] = (v >> 40) & ((1 << 20) - 1);
+                        ct_slots[(base + 3) * n + j] = v >> 60;
+                    }
+                }
+
+                let mut ct_lkp = vec![0u64; 19 * n];
+                ct_lkp[..6 * n].copy_from_slice(&ct_slots[..6 * n]);
+                for j in 0..n {
+                    ct_lkp[6 * n + j] = fp0.add(ct_slots[5 * n + j], top_shift_off);
+                }
+                ct_lkp[7 * n..19 * n].copy_from_slice(&ct_slots[6 * n..18 * n]);
+
+                Ok((partial_rns, ctm_h, ct_slots, ct_lkp))
+            })
+            .collect();
+
+        let mult_slots = TABLE_SIZE / n;
+        let off_mult = 18 * m_cnt;
+        let total_slots = off_mult + mult_slots;
+        let mut flat = vec![0u64; total_slots * n];
+        let mut lkp_entries = vec![0u64; 19 * m_cnt * n];
+        let mut partial_rns_batch = Vec::with_capacity(m_cnt);
+        let mut ctm_handles = Vec::with_capacity(m_cnt);
+
+        for (idx, item) in per_ct.into_iter().enumerate() {
+            let (prns, ch, slots_18, lkp_19) = item?;
+            flat[idx * 18 * n..(idx + 1) * 18 * n].copy_from_slice(&slots_18);
+            lkp_entries[idx * 19 * n..(idx + 1) * 19 * n].copy_from_slice(&lkp_19);
+            partial_rns_batch.push(prns);
+            ctm_handles.push(ch);
+        }
+
+        let mults = count_multiplicities_parallel(&lkp_entries)?;
+        flat[off_mult * n..(off_mult + mult_slots) * n].copy_from_slice(&mults);
+
+        let pd_pcs = CommittedMatrixPcs::commit_with_rng(
+            fp0,
+            &flat,
+            log_n,
+            crate::succinct_pcs::T_COLS_128,
+            crate::succinct_pcs::DEFAULT_BLOWUP,
+            PcsRng::from_seed(*pcs_seed),
+        );
+
+        let pd_ctx = compute_pd_batch_fs_context(
+            self.party_id,
+            tag,
+            &ctm_handles,
+            &partial_rns_batch,
+            &self.key_pcs_root,
+            &pd_pcs.root,
+        );
+        let r_pd_reps: [[u64; 3]; R_PD_BATCH_REPS] = std::array::from_fn(|rep| {
+            std::array::from_fn(|k_idx| derive_pd_batch_point(&pd_ctx, rep, params.qp[k_idx]))
+        });
+
+        let logup_proof = prove_logup_gkr_with_mults(
+            &fp0,
+            &lkp_entries,
+            &mults,
+            LogUpConfig::MonolithicC5,
+            &pd_ctx,
+        );
+
+        let (pd_vf, rep_meta) = build_pd_batch_v_families(params, &r_pd_reps);
+
+        // Compute evaluations across all `m_cnt` ciphertexts and `R_PD_BATCH_REPS` repetitions in parallel:
+        type PerCtEvals = (
+            [u64; R_PD_BATCH_REPS],
+            [[[u64; 3]; 2]; R_PD_BATCH_REPS],
+            [u64; R_PD_BATCH_REPS],
+            [[[u64; 3]; 2]; R_PD_BATCH_REPS],
+        );
+        let ct_evals: Vec<PerCtEvals> = (0..m_cnt)
+            .into_par_iter()
+            .map(|idx| {
+                let off_e = idx * 18;
+                let off_k = off_e + 6;
+                let mut ep0 = [0u64; R_PD_BATCH_REPS];
+                let mut ep12 = [[[0u64; 3]; 2]; R_PD_BATCH_REPS];
+                let mut kp0 = [0u64; R_PD_BATCH_REPS];
+                let mut kp12 = [[[0u64; 3]; 2]; R_PD_BATCH_REPS];
+
+                for (rep, &(vf_r0, vf_r0_n1, e_map, k_map)) in rep_meta.iter().enumerate() {
+                    let mut es0 = 0u64;
+                    for m in 0..6 {
+                        let w = fp0.pow(2, (20 * m) as u64);
+                        let dm =
+                            fp0.dot(&flat[(off_e + m) * n..(off_e + m + 1) * n], &pd_vf[vf_r0]);
+                        es0 = fp0.add(es0, fp0.mul(w, dm));
+                    }
+                    ep0[rep] = es0;
+
+                    let mut ks0 = 0u64;
+                    for m in 0..4 {
+                        let w = fp0.pow(2, (20 * m) as u64);
+                        let dm = fp0.dot(
+                            &flat[(off_k + m) * n..(off_k + m + 1) * n],
+                            &pd_vf[vf_r0_n1],
+                        );
+                        ks0 = fp0.add(ks0, fp0.mul(w, dm));
+                    }
+                    kp0[rep] = ks0;
+
+                    for li in 0..2 {
+                        for b in 0..3 {
+                            let mut es = 0u64;
+                            for m in 0..6 {
+                                let vfi = e_map[li][m][b];
+                                es += fp0
+                                    .dot(&flat[(off_e + m) * n..(off_e + m + 1) * n], &pd_vf[vfi]);
+                            }
+                            ep12[rep][li][b] = es;
+
+                            let base_k = off_k + (li + 1) * 4;
+                            let mut ks = 0u64;
+                            for m in 0..4 {
+                                let vfi = k_map[li][m][b];
+                                ks += fp0.dot(
+                                    &flat[(base_k + m) * n..(base_k + m + 1) * n],
+                                    &pd_vf[vfi],
+                                );
+                            }
+                            kp12[rep][li][b] = ks;
+                        }
+                    }
+                }
+                (ep0, ep12, kp0, kp12)
+            })
+            .collect();
+
+        let mut e_shifted_p0 = Vec::with_capacity(m_cnt);
+        let mut e_shifted_p12_subsums = Vec::with_capacity(m_cnt);
+        let mut k_p0 = Vec::with_capacity(m_cnt);
+        let mut k_p12_subsums = Vec::with_capacity(m_cnt);
+        let mut pd_claims = Vec::with_capacity(m_cnt * R_PD_BATCH_REPS * 14 + 2);
+
+        let e_w0: [u64; 6] = std::array::from_fn(|m| fp0.pow(2, (20 * m) as u64));
+        let k_w0: [u64; 4] = std::array::from_fn(|m| fp0.pow(2, (20 * m) as u64));
+
+        for (idx, (ep0, ep12, kp0, kp12)) in ct_evals.into_iter().enumerate() {
+            let off_e = idx * 18;
+            let off_k = off_e + 6;
+            for (rep, &(vf_r0, vf_r0_n1, e_map, k_map)) in rep_meta.iter().enumerate() {
+                let e_terms0: Vec<(usize, u64)> = (0..6).map(|m| (off_e + m, e_w0[m])).collect();
+                pd_claims.push(SlotLinearClaim::single_vec(vf_r0, e_terms0, ep0[rep]));
+
+                let k_terms0: Vec<(usize, u64)> = (0..4).map(|m| (off_k + m, k_w0[m])).collect();
+                pd_claims.push(SlotLinearClaim::single_vec(vf_r0_n1, k_terms0, kp0[rep]));
+
+                for li in 0..2 {
+                    for b in 0..3 {
+                        let e_sub: Vec<(usize, Vec<(usize, u64)>)> = (0..6)
+                            .map(|m| (e_map[li][m][b], vec![(off_e + m, 1)]))
+                            .collect();
+                        pd_claims.push(SlotLinearClaim {
+                            terms: e_sub,
+                            rhs: ep12[rep][li][b],
+                        });
+
+                        let base_k = off_k + (li + 1) * 4;
+                        let k_sub: Vec<(usize, Vec<(usize, u64)>)> = (0..4)
+                            .map(|m| (k_map[li][m][b], vec![(base_k + m, 1)]))
+                            .collect();
+                        pd_claims.push(SlotLinearClaim {
+                            terms: k_sub,
+                            rhs: kp12[rep][li][b],
+                        });
+                    }
+                }
+            }
+            e_shifted_p0.push(ep0);
+            e_shifted_p12_subsums.push(ep12);
+            k_p0.push(kp0);
+            k_p12_subsums.push(kp12);
+        }
+
+        // Discharge single shared `LogUpGkrProof` (`MonolithicC5`) witness & table MLEs on `pd_pcs`:
+        let (wit_zs, z_tab) = replay_pd_logup_points(&fp0, &logup_proof, &pd_ctx);
+        let mut pd_vf_full = pd_vf.clone();
+        {
+            let zw = &wit_zs[0];
+            let v_zw = pd_vf_full.len();
+            pd_vf_full.push(build_eq_poly_le(&fp0, &zw[..log_n]));
+            let eq_hi = build_eq_poly_le(&fp0, &zw[log_n..]);
+            let mut const_acc = 0u64;
+            let mut map: BTreeMap<usize, u64> = BTreeMap::new();
+            for idx in 0..m_cnt {
+                let off_e = idx * 18;
+                let off_k = off_e + 6;
+                let lkp_base = idx * 19;
+                for m in 0..6 {
+                    let eq_val = eq_hi[lkp_base + m];
+                    let slot_e = map.entry(off_e + m).or_insert(0);
+                    *slot_e = fp0.add(*slot_e, eq_val);
+                }
+                let eq_narrow = eq_hi[lkp_base + 6];
+                const_acc = fp0.add(const_acc, fp0.mul(eq_narrow, top_shift_off));
+                let slot_top = map.entry(off_e + 5).or_insert(0);
+                *slot_top = fp0.add(*slot_top, eq_narrow);
+                for m in 0..12 {
+                    map.insert(off_k + m, eq_hi[lkp_base + 7 + m]);
+                }
+            }
+            pd_claims.push(SlotLinearClaim::single_vec(
+                v_zw,
+                map.into_iter().collect(),
+                fp0.sub(logup_proof.witness_trees[0].leaf_payload_eval, const_acc),
+            ));
+        }
+        {
+            let v_zt = pd_vf_full.len();
+            pd_vf_full.push(build_eq_poly_le(&fp0, &z_tab[..log_n]));
+            let eq_thi = build_eq_poly_le(&fp0, &z_tab[log_n..TABLE_LOG2]);
+            let t_terms: Vec<(usize, u64)> =
+                (0..mult_slots).map(|s| (off_mult + s, eq_thi[s])).collect();
+            pd_claims.push(SlotLinearClaim::single_vec(
+                v_zt,
+                t_terms,
+                logup_proof.table_tree.leaf_payload_eval,
+            ));
+        }
+
+        let pd_pcs_opening = pd_pcs.open_slot_claims(log_n, &pd_vf_full, &pd_claims, &pd_ctx);
+
+        // Open `self.key_pcs` ONCE across all `R_PD_BATCH_REPS` challenge points!
+        let mut key_evals = [[[0u64; 2]; 3]; R_PD_BATCH_REPS];
+        let mut key_p12_subsums = [[[[0u64; 3]; 2]; 2]; R_PD_BATCH_REPS];
+        let mut key_claims = Vec::with_capacity(R_PD_BATCH_REPS * 14);
+
+        for (rep, &(vf_r0, _, e_map, _)) in rep_meta.iter().enumerate() {
+            let s_sh0 = fp0.dot(&self.key_shifted_cols[0], &pd_vf[vf_r0]);
+            let s2_sh0 = fp0.add(
+                fp0.dot(&self.key_shifted_cols[1], &pd_vf[vf_r0]),
+                fp0.mul(
+                    1u64 << 20,
+                    fp0.dot(&self.key_shifted_cols[2], &pd_vf[vf_r0]),
+                ),
+            );
+            key_evals[rep][0] = [s_sh0, s2_sh0];
+            key_claims.push(SlotLinearClaim::single_vec(vf_r0, vec![(0, 1)], s_sh0));
+            key_claims.push(SlotLinearClaim::single_vec(
+                vf_r0,
+                vec![(1, 1), (2, 1u64 << 20)],
+                s2_sh0,
+            ));
+
+            for (li, em_li) in e_map.iter().enumerate() {
+                let fpl = &params.fp[li + 1];
+                for b in 0..3 {
+                    let vf_s = em_li[0][b];
+                    let ss = fp0.dot(&self.key_shifted_cols[0], &pd_vf[vf_s]);
+                    key_p12_subsums[rep][li][0][b] = ss;
+                    key_claims.push(SlotLinearClaim::single_vec(vf_s, vec![(0, 1)], ss));
+
+                    let mut s2s = 0u64;
+                    let mut s2_terms = Vec::with_capacity(2);
+                    for (m, em_m) in em_li.iter().enumerate().take(2) {
+                        let vfi = em_m[b];
+                        s2s += fp0.dot(&self.key_shifted_cols[1 + m], &pd_vf[vfi]);
+                        s2_terms.push((vfi, vec![(1 + m, 1)]));
+                    }
+                    key_p12_subsums[rep][li][1][b] = s2s;
+                    key_claims.push(SlotLinearClaim {
+                        terms: s2_terms,
+                        rhs: s2s,
+                    });
+                }
+                key_evals[rep][li + 1][0] = combine_21b_mod(fpl, &key_p12_subsums[rep][li][0]);
+                key_evals[rep][li + 1][1] = combine_21b_mod(fpl, &key_p12_subsums[rep][li][1]);
+            }
+        }
+
+        let key_pcs_opening = self
+            .key_pcs
+            .open_slot_claims(log_n, &pd_vf, &key_claims, &pd_ctx);
+
+        Ok(PdBatchSuccinctProof {
+            party_id: self.party_id,
+            batch_len: m_cnt,
+            partial_rns_batch,
+            pd_pcs_root: pd_pcs.root,
+            shape_mr: pd_pcs.shape.mr as u8,
+            shape_mc: pd_pcs.shape.mc as u8,
+            t_cols: pd_pcs.shape.t_cols as u16,
+            blow: pd_pcs.shape.blow as u8,
+            key_evals,
+            key_p12_subsums,
+            key_pcs_opening,
+            e_shifted_p0,
+            e_shifted_p12_subsums,
+            k_p0,
+            k_p12_subsums,
+            logup_proof,
+            pd_pcs_opening,
+        })
+    }
+}
+
+/// Standalone Zero-Witness Verifier for `PdBatchSuccinctProof` (`0` secret key share access!):
+/// Verifies `key_pcs_opening` ONCE against `expected_key_root`, `pd_pcs_opening` + shared `MonolithicC5`
+/// `D1b` LogUp-GKR against `pd_pcs_root`, and checks the 3-prime `R_PD` polynomial identity across
+/// ALL `M` ciphertexts at `R_PD_BATCH_REPS = 6` independent witness-bound points (`>= 282`-bit RBR!).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pd_batch_succinct_proof(
+    params: &HoistedParams,
+    expected_party_id: usize,
+    expected_key_root: &[u8; 32],
+    expected_key_shape: &PcsShape,
+    smudge_bound: u128,
+    smudge_top_bits: u32,
+    ct_designated_masked_batch: &[Ct3],
+    tag: &str,
+    prf: &PdBatchSuccinctProof,
+) -> Result<(), String> {
+    let n = params.n;
+    let log_n = n.trailing_zeros() as usize;
+    let fp0 = params.fp[0];
+    let m_cnt = ct_designated_masked_batch.len();
+
+    if m_cnt == 0
+        || prf.party_id != expected_party_id
+        || prf.batch_len != m_cnt
+        || prf.partial_rns_batch.len() != m_cnt
+        || prf.e_shifted_p0.len() != m_cnt
+        || prf.e_shifted_p12_subsums.len() != m_cnt
+        || prf.k_p0.len() != m_cnt
+        || prf.k_p12_subsums.len() != m_cnt
+    {
+        return Err("PdBatchSuccinctProof header or batch count mismatch".into());
+    }
+
+    for prns in &prf.partial_rns_batch {
+        if prns.len() != 3 * n {
+            return Err("PdBatchSuccinctProof partial_rns length mismatch".into());
+        }
+        for k in 0..3 {
+            let qk = params.qp[k];
+            if prns[k * n..(k + 1) * n].iter().any(|&v| v >= qk) {
+                return Err("PdBatchSuccinctProof non-canonical partial residue".into());
+            }
+        }
+    }
+
+    let ctm_handles: Vec<[u8; 32]> = ct_designated_masked_batch
+        .par_iter()
+        .map(ct3_handle)
+        .collect();
+    let pd_ctx = compute_pd_batch_fs_context(
+        prf.party_id,
+        tag,
+        &ctm_handles,
+        &prf.partial_rns_batch,
+        expected_key_root,
+        &prf.pd_pcs_root,
+    );
+    let r_pd_reps: [[u64; 3]; R_PD_BATCH_REPS] = std::array::from_fn(|rep| {
+        std::array::from_fn(|k_idx| derive_pd_batch_point(&pd_ctx, rep, params.qp[k_idx]))
+    });
+
+    if prf.logup_proof.config != LogUpConfig::MonolithicC5
+        || prf.logup_proof.witness_trees.len() != 1
+        || prf.logup_proof.total_lookups != 19 * m_cnt * n
+        || prf.logup_proof.witness_trees[0].active_len != 19 * m_cnt * n
+    {
+        return Err("PdBatchSuccinctProof LogUp shape/config mismatch".into());
+    }
+    verify_logup_gkr(&fp0, &prf.logup_proof, &pd_ctx, None)?;
+
+    let max_subsum = 6u64 * (n as u64) * (1u64 << 41);
+    for rep in 0..R_PD_BATCH_REPS {
+        if prf.key_evals[rep][0][0] >= fp0.p || prf.key_evals[rep][0][1] >= fp0.p {
+            return Err("PdBatchSuccinctProof non-canonical key_evals".into());
+        }
+        for li in 0..2 {
+            for b in 0..3 {
+                if prf.key_p12_subsums[rep][li][0][b] > max_subsum
+                    || prf.key_p12_subsums[rep][li][1][b] > max_subsum
+                {
+                    return Err("PdBatchSuccinctProof key 21b subsum overflow".into());
+                }
+            }
+        }
+    }
+    for idx in 0..m_cnt {
+        for rep in 0..R_PD_BATCH_REPS {
+            if prf.e_shifted_p0[idx][rep] >= fp0.p || prf.k_p0[idx][rep] >= fp0.p {
+                return Err("PdBatchSuccinctProof non-canonical p0 evaluation".into());
+            }
+            for li in 0..2 {
+                for b in 0..3 {
+                    if prf.e_shifted_p12_subsums[idx][rep][li][b] > max_subsum
+                        || prf.k_p12_subsums[idx][rep][li][b] > max_subsum
+                    {
+                        return Err("PdBatchSuccinctProof witness 21b subsum overflow".into());
+                    }
+                }
+            }
+        }
+    }
+
+    let (pd_vf, rep_meta) = build_pd_batch_v_families(params, &r_pd_reps);
+
+    // 1. Verify `key_pcs_opening` ONCE against `expected_key_root`:
+    let mut key_claims = Vec::with_capacity(R_PD_BATCH_REPS * 14);
+    for (rep, &(vf_r0, _, e_map, _)) in rep_meta.iter().enumerate() {
+        key_claims.push(SlotLinearClaim::single_vec(
+            vf_r0,
+            vec![(0, 1)],
+            prf.key_evals[rep][0][0],
+        ));
+        key_claims.push(SlotLinearClaim::single_vec(
+            vf_r0,
+            vec![(1, 1), (2, 1u64 << 20)],
+            prf.key_evals[rep][0][1],
+        ));
+        for (li, em_li) in e_map.iter().enumerate() {
+            let fpl = &params.fp[li + 1];
+            for b in 0..3 {
+                let vf_s = em_li[0][b];
+                key_claims.push(SlotLinearClaim::single_vec(
+                    vf_s,
+                    vec![(0, 1)],
+                    prf.key_p12_subsums[rep][li][0][b],
+                ));
+                let s2_terms: Vec<(usize, Vec<(usize, u64)>)> = em_li
+                    .iter()
+                    .take(2)
+                    .enumerate()
+                    .map(|(m, em_m)| (em_m[b], vec![(1 + m, 1)]))
+                    .collect();
+                key_claims.push(SlotLinearClaim {
+                    terms: s2_terms,
+                    rhs: prf.key_p12_subsums[rep][li][1][b],
+                });
+            }
+            if prf.key_evals[rep][li + 1][0]
+                != combine_21b_mod(fpl, &prf.key_p12_subsums[rep][li][0])
+                || prf.key_evals[rep][li + 1][1]
+                    != combine_21b_mod(fpl, &prf.key_p12_subsums[rep][li][1])
+            {
+                return Err("PdBatchSuccinctProof key_evals inconsistent with 21b subsums".into());
+            }
+        }
+    }
+    verify_slot_claims(
+        &fp0,
+        &SlotClaimsQuery {
+            shape: expected_key_shape,
+            root: expected_key_root,
+            log_n,
+            v_families: &pd_vf,
+            claims: &key_claims,
+            context: &pd_ctx,
+        },
+        &prf.key_pcs_opening,
+    )?;
+
+    // 2. Verify `pd_pcs_opening` against canonical `pd_shape` & `prf.pd_pcs_root`:
+    let mult_slots = TABLE_SIZE / n;
+    let off_mult = 18 * m_cnt;
+    let total_slots = off_mult + mult_slots;
+    let pd_shape = PcsShape::for_len(
+        &fp0,
+        total_slots * n,
+        log_n,
+        crate::succinct_pcs::T_COLS_128,
+        crate::succinct_pcs::DEFAULT_BLOWUP,
+    );
+    if (
+        prf.shape_mr as usize,
+        prf.shape_mc as usize,
+        prf.t_cols as usize,
+        prf.blow as usize,
+    ) != (pd_shape.mr, pd_shape.mc, pd_shape.t_cols, pd_shape.blow)
+    {
+        return Err("PdBatchSuccinctProof non-canonical PCS shape".into());
+    }
+
+    let e_w0: [u64; 6] = std::array::from_fn(|m| fp0.pow(2, (20 * m) as u64));
+    let k_w0: [u64; 4] = std::array::from_fn(|m| fp0.pow(2, (20 * m) as u64));
+    let mut pd_claims = Vec::with_capacity(m_cnt * R_PD_BATCH_REPS * 14 + 2);
+
+    for idx in 0..m_cnt {
+        let off_e = idx * 18;
+        let off_k = off_e + 6;
+        for (rep, &(vf_r0, vf_r0_n1, e_map, k_map)) in rep_meta.iter().enumerate() {
+            let e_terms0: Vec<(usize, u64)> = (0..6).map(|m| (off_e + m, e_w0[m])).collect();
+            pd_claims.push(SlotLinearClaim::single_vec(
+                vf_r0,
+                e_terms0,
+                prf.e_shifted_p0[idx][rep],
+            ));
+
+            let k_terms0: Vec<(usize, u64)> = (0..4).map(|m| (off_k + m, k_w0[m])).collect();
+            pd_claims.push(SlotLinearClaim::single_vec(
+                vf_r0_n1,
+                k_terms0,
+                prf.k_p0[idx][rep],
+            ));
+
+            for li in 0..2 {
+                for b in 0..3 {
+                    let e_sub: Vec<(usize, Vec<(usize, u64)>)> = (0..6)
+                        .map(|m| (e_map[li][m][b], vec![(off_e + m, 1)]))
+                        .collect();
+                    pd_claims.push(SlotLinearClaim {
+                        terms: e_sub,
+                        rhs: prf.e_shifted_p12_subsums[idx][rep][li][b],
+                    });
+
+                    let base_k = off_k + (li + 1) * 4;
+                    let k_sub: Vec<(usize, Vec<(usize, u64)>)> = (0..4)
+                        .map(|m| (k_map[li][m][b], vec![(base_k + m, 1)]))
+                        .collect();
+                    pd_claims.push(SlotLinearClaim {
+                        terms: k_sub,
+                        rhs: prf.k_p12_subsums[idx][rep][li][b],
+                    });
+                }
+            }
+        }
+    }
+
+    let top_shift_off = ((1u64 << 20) - (1u64 << smudge_top_bits)) % fp0.p;
+    let (wit_zs, z_tab) = replay_pd_logup_points(&fp0, &prf.logup_proof, &pd_ctx);
+    let mut pd_vf_full = pd_vf;
+    {
+        let zw = &wit_zs[0];
+        if zw.len() < log_n {
+            return Err("PdBatchSuccinctProof LogUp zw dimension too small".into());
+        }
+        let v_zw = pd_vf_full.len();
+        pd_vf_full.push(build_eq_poly_le(&fp0, &zw[..log_n]));
+        let eq_hi = build_eq_poly_le(&fp0, &zw[log_n..]);
+        if eq_hi.len() < 19 * m_cnt {
+            return Err("PdBatchSuccinctProof LogUp eq_hi length too small".into());
+        }
+        let mut const_acc = 0u64;
+        let mut map: BTreeMap<usize, u64> = BTreeMap::new();
+        for idx in 0..m_cnt {
+            let off_e = idx * 18;
+            let off_k = off_e + 6;
+            let lkp_base = idx * 19;
+            for m in 0..6 {
+                let eq_val = eq_hi[lkp_base + m];
+                let slot_e = map.entry(off_e + m).or_insert(0);
+                *slot_e = fp0.add(*slot_e, eq_val);
+            }
+            let eq_narrow = eq_hi[lkp_base + 6];
+            const_acc = fp0.add(const_acc, fp0.mul(eq_narrow, top_shift_off));
+            let slot_top = map.entry(off_e + 5).or_insert(0);
+            *slot_top = fp0.add(*slot_top, eq_narrow);
+            for m in 0..12 {
+                map.insert(off_k + m, eq_hi[lkp_base + 7 + m]);
+            }
+        }
+        pd_claims.push(SlotLinearClaim::single_vec(
+            v_zw,
+            map.into_iter().collect(),
+            fp0.sub(
+                prf.logup_proof.witness_trees[0].leaf_payload_eval,
+                const_acc,
+            ),
+        ));
+    }
+    {
+        let v_zt = pd_vf_full.len();
+        pd_vf_full.push(build_eq_poly_le(&fp0, &z_tab[..log_n]));
+        let eq_thi = build_eq_poly_le(&fp0, &z_tab[log_n..TABLE_LOG2]);
+        let t_terms: Vec<(usize, u64)> =
+            (0..mult_slots).map(|s| (off_mult + s, eq_thi[s])).collect();
+        pd_claims.push(SlotLinearClaim::single_vec(
+            v_zt,
+            t_terms,
+            prf.logup_proof.table_tree.leaf_payload_eval,
+        ));
+    }
+
+    verify_slot_claims(
+        &fp0,
+        &SlotClaimsQuery {
+            shape: &pd_shape,
+            root: &prf.pd_pcs_root,
+            log_n,
+            v_families: &pd_vf_full,
+            claims: &pd_claims,
+            context: &pd_ctx,
+        },
+        &prf.pd_pcs_opening,
+    )?;
+
+    // 3. Check 3-prime `R_PD` polynomial identity across all `m_cnt` ciphertexts and all `6` reps in parallel!
+    let poly_err = (0..m_cnt).into_par_iter().find_map_any(|idx| {
+        let ctm = &ct_designated_masked_batch[idx];
+        let prns = &prf.partial_rns_batch[idx];
+        for (rep, r_pd) in r_pd_reps.iter().enumerate() {
+            for (k_idx, &r) in r_pd.iter().enumerate() {
+                let fpk = &params.fp[k_idx];
+                let qk = fpk.p;
+                let ones_q = fpk.ones_eval(n, r);
+                let rn_plus_1 = fpk.add(fpk.pow(r, n as u64), 1);
+
+                let p_ev = fpk.eval_poly(&prns[k_idx * n..(k_idx + 1) * n], r);
+                let c1_ev = fpk.eval_poly(&ctm.c1[k_idx * n..(k_idx + 1) * n], r);
+                let c2_ev = fpk.eval_poly(&ctm.c2[k_idx * n..(k_idx + 1) * n], r);
+
+                let s_ev = fpk.sub(prf.key_evals[rep][k_idx][0], ones_q);
+                let s2_ev = fpk.sub(
+                    prf.key_evals[rep][k_idx][1],
+                    fpk.mul((S2_SHIFT as u64) % qk, ones_q),
+                );
+                let e_sh_ev = if k_idx == 0 {
+                    prf.e_shifted_p0[idx][rep]
+                } else {
+                    combine_21b_mod(fpk, &prf.e_shifted_p12_subsums[idx][rep][k_idx - 1])
+                };
+                let e_bound_mod_q = (smudge_bound % (qk as u128)) as u64;
+                let e_ev = fpk.sub(e_sh_ev, fpk.mul(e_bound_mod_q, ones_q));
+                let k_ev = if k_idx == 0 {
+                    prf.k_p0[idx][rep]
+                } else {
+                    combine_21b_mod(fpk, &prf.k_p12_subsums[idx][rep][k_idx - 1])
+                };
+
+                let rhs = fpk.sub(
+                    fpk.add(
+                        fpk.red128(s_ev as u128 * c1_ev as u128 + s2_ev as u128 * c2_ev as u128),
+                        e_ev,
+                    ),
+                    fpk.mul(rn_plus_1, k_ev),
+                );
+                if p_ev != rhs {
+                    return Some(format!(
+                        "R_PD batch polynomial check failed at idx {idx}, rep {rep}, mod q_{k_idx}"
+                    ));
+                }
+            }
+        }
+        None
+    });
+    if let Some(e) = poly_err {
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Standalone Verifier for `PdSuccinctProof` (`0` secret key share access!):
@@ -1229,11 +2098,32 @@ impl ThreeCustodianCluster {
             let key_pcs_root = key_pcs.root;
             let key_pcs_shape = key_pcs.shape;
 
+            let mut s1_neg_ntt: [Vec<u64>; 3] = std::array::from_fn(|k_idx| {
+                let qk = params.qp[k_idx];
+                s_shares[i].iter().map(|&x| from_i64(x, qk)).collect()
+            });
+            let mut s1_cyc_ntt = s1_neg_ntt.clone();
+            let mut s2_neg_ntt: [Vec<u64>; 3] = std::array::from_fn(|k_idx| {
+                let qk = params.qp[k_idx];
+                s2_shares[i].iter().map(|&x| from_i64(x, qk)).collect()
+            });
+            let mut s2_cyc_ntt = s2_neg_ntt.clone();
+            for k_idx in 0..3 {
+                engine.neg_ntts[k_idx].forward(&mut s1_neg_ntt[k_idx]);
+                engine.neg_ntts[k_idx].forward(&mut s2_neg_ntt[k_idx]);
+                engine.cyc_ntts[k_idx].forward(&mut s1_cyc_ntt[k_idx]);
+                engine.cyc_ntts[k_idx].forward(&mut s2_cyc_ntt[k_idx]);
+            }
+
             CustodianParty {
                 party_id: i,
                 params: params.clone(),
                 s_share: s_shares[i].clone(),
                 s2_share: s2_shares[i].clone(),
+                s1_neg_ntt,
+                s2_neg_ntt,
+                s1_cyc_ntt,
+                s2_cyc_ntt,
                 key_pcs_root,
                 key_pcs_shape,
                 key_pcs,
@@ -1623,6 +2513,279 @@ impl ThreeCustodianCluster {
         }
         self.total_s2e_crossings += 1;
         Ok((ct, h))
+    }
+
+    /// Parallel dealerless generation of `B` correlated `(Enc_{pk}(R_b), [R_{b, coefs}])` crossing mask pairs:
+    /// Each custodian `i in 0..3` draws ONE batch root seed from its private `custodians[i].rng` and
+    /// derives independent per-index sub-seeds in `rayon` parallel across `(i, b) in 0..3 x 0..B`!
+    fn generate_crossing_mask_pairs_batch(
+        &mut self,
+        coef_lists: &[Vec<usize>],
+        full_poly: bool,
+    ) -> (Vec<Ct>, Vec<Vec<SharedScalar>>) {
+        let b_cnt = coef_lists.len();
+        if b_cnt == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let n = self.params.n;
+        let fp_t = self.params.fp_t;
+        let pub_key = self.pub_key.clone();
+        let rns = pub_key.rns_q.clone();
+
+        let party_seeds: [[u8; 32]; 3] =
+            std::array::from_fn(|i| self.custodians[i].rng.next_block());
+
+        // Parallelize all `3 * b_cnt` RLWE `encrypt_pk` mask encryptions across cores!
+        let tasks: Vec<(usize, usize)> = (0..3)
+            .flat_map(|i| (0..b_cnt).map(move |b| (i, b)))
+            .collect();
+        let encrypted_parts: Vec<(Ct, Vec<u64>)> = tasks
+            .into_par_iter()
+            .map(|(i, b)| {
+                let mut sh = Sha256::new();
+                sh.update(b"DARKGDN_CROSS_MASK_BATCH_V2|");
+                sh.update(party_seeds[i]);
+                sh.update((i as u32).to_le_bytes());
+                sh.update((b as u64).to_le_bytes());
+                let mut sub_rng = PcsRng::from_seed(sh.finalize().into());
+
+                let coefs = &coef_lists[b];
+                let mut r_i = vec![0u64; n];
+                if full_poly {
+                    for r_slot in r_i.iter_mut() {
+                        let blk = sub_rng.next_block();
+                        *r_slot = fp_t.red128(u128::from_le_bytes(blk[0..16].try_into().unwrap()));
+                    }
+                } else {
+                    for &k in coefs {
+                        let blk = sub_rng.next_block();
+                        r_i[k] = fp_t.red128(u128::from_le_bytes(blk[0..16].try_into().unwrap()));
+                    }
+                }
+                let selected_vals: Vec<u64> = coefs.iter().map(|&k| r_i[k]).collect();
+                let ct_i = pub_key.encrypt_pk(&r_i, &mut sub_rng);
+                (ct_i, selected_vals)
+            })
+            .collect();
+
+        let ct_sums: Vec<Ct> = (0..b_cnt)
+            .into_par_iter()
+            .map(|b| {
+                let mut c0 = encrypted_parts[b].0.c0.clone();
+                let mut c1 = encrypted_parts[b].0.c1.clone();
+                for i in 1..3 {
+                    let part = &encrypted_parts[i * b_cnt + b].0;
+                    rns.add_assign(&mut c0, &part.c0);
+                    rns.add_assign(&mut c1, &part.c1);
+                }
+                Ct { c0, c1 }
+            })
+            .collect();
+
+        let mut sh_batch: Vec<Vec<SharedScalar>> = coef_lists
+            .iter()
+            .map(|coefs| {
+                vec![
+                    SharedScalar {
+                        parties: [PartyShare { val: 0, mac: 0 }; 3],
+                    };
+                    coefs.len()
+                ]
+            })
+            .collect();
+
+        for i in 0..3 {
+            for b in 0..b_cnt {
+                let vals = &encrypted_parts[i * b_cnt + b].1;
+                for (pos, &rv) in vals.iter().enumerate() {
+                    let s_val = self.share_authenticated(rv);
+                    sh_batch[b][pos] = self.spdz_add(sh_batch[b][pos], s_val);
+                }
+            }
+        }
+        (ct_sums, sh_batch)
+    }
+
+    /// **Batched `E2S` Masked Public Decryption (`e2s_ct3_batch`)**:
+    /// - Enforces hard `C8` verification on ALL `M` ciphertexts across ALL 3 custodians BEFORE generating
+    ///   masks or touching any secret share (`0` decryption-oracle leakage!);
+    /// - Runs 1 folded `PdBatchSuccinctProof` + 1 shared `MonolithicC5` `D1b` LogUp + 1 `key_pcs` opening
+    ///   per custodian instead of `M` separate commitments & proofs!
+    pub fn e2s_ct3_batch(
+        &mut self,
+        designated_handles: &[[u8; 32]],
+        cts: &[Ct3],
+        slot_lists: &[Vec<usize>],
+        tag: &str,
+    ) -> Result<Vec<Vec<SharedScalar>>, String> {
+        let m_cnt = cts.len();
+        if m_cnt == 0 || designated_handles.len() != m_cnt || slot_lists.len() != m_cnt {
+            return Err("C8 ABORT: e2s_ct3_batch count mismatch or empty batch".into());
+        }
+        let n = self.params.n;
+
+        // Hard `C8` pre-flight check across all 3 custodians BEFORE any RNG / mask / key operation:
+        for idx in 0..m_cnt {
+            let ct = &cts[idx];
+            if ct.c0.len() != 3 * n || ct.c1.len() != 3 * n || ct.c2.len() != 3 * n {
+                return Err("C8 ABORT: malformed Ct3 length in e2s_ct3_batch".into());
+            }
+            for k in 0..3 {
+                let qk = self.params.qp[k];
+                if ct.c0[k * n..(k + 1) * n].iter().any(|&v| v >= qk)
+                    || ct.c1[k * n..(k + 1) * n].iter().any(|&v| v >= qk)
+                    || ct.c2[k * n..(k + 1) * n].iter().any(|&v| v >= qk)
+                {
+                    return Err("C8 ABORT: non-canonical Ct3 residue in e2s_ct3_batch".into());
+                }
+            }
+            if ct3_handle(ct) != designated_handles[idx] {
+                return Err(format!(
+                    "C8 ABORT: Ct3 payload at idx {idx} does not match designated handle"
+                ));
+            }
+            for p in 0..3 {
+                if !self.custodians[p].has_verified_handle(&designated_handles[idx]) {
+                    return Err(format!(
+                        "C8 ABORT (party {p}): refused batch E2S on unverified ciphertext handle at idx {idx} for `{tag}`"
+                    ));
+                }
+            }
+        }
+
+        let (ct_masks_r, r_shares_batch) =
+            self.generate_crossing_mask_pairs_batch(slot_lists, true);
+        let params_ref = &self.params;
+        let ctm_batch: Vec<Ct3> = (0..m_cnt)
+            .into_par_iter()
+            .map(|idx| subtract_ct2_from_ct3(params_ref, &cts[idx], &ct_masks_r[idx]))
+            .collect();
+
+        let cust_seeds: [([u8; 32], [u8; 32]); 3] = std::array::from_fn(|i| {
+            (
+                self.custodians[i].rng.next_block(),
+                self.custodians[i].rng.next_block(),
+            )
+        });
+        let engine_ref = &self.engine;
+        let pd_proofs: Vec<PdBatchSuccinctProof> = self
+            .custodians
+            .par_iter()
+            .enumerate()
+            .map(|(i, cust)| {
+                cust.prove_r_pd_batch_internal(
+                    engine_ref,
+                    cts,
+                    &ct_masks_r,
+                    &cust_seeds[i].0,
+                    &cust_seeds[i].1,
+                    tag,
+                )
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let custodians_ref = &self.custodians;
+        (0..3).into_par_iter().try_for_each(|i| {
+            verify_pd_batch_succinct_proof(
+                params_ref,
+                i,
+                &custodians_ref[i].key_pcs_root,
+                &custodians_ref[i].key_pcs_shape,
+                custodians_ref[i].smudge_bound,
+                custodians_ref[i].smudge_top_bits,
+                &ctm_batch,
+                tag,
+                &pd_proofs[i],
+            )
+        })?;
+
+        let rns = &self.engine.rns_q;
+        let decoded_vals: Vec<Vec<u64>> = (0..m_cnt)
+            .into_par_iter()
+            .map(|idx| {
+                let mut acc = ctm_batch[idx].c0.clone();
+                for prf in &pd_proofs {
+                    rns.add_assign(&mut acc, &prf.partial_rns_batch[idx]);
+                }
+                slot_lists[idx]
+                    .iter()
+                    .map(|&k| rns.decrypt_round(&[acc[k], acc[n + k], acc[2 * n + k]]))
+                    .collect()
+            })
+            .collect();
+
+        self.total_e2s_crossings += m_cnt as u64;
+        let mut out_batch = Vec::with_capacity(m_cnt);
+        for (idx, dec_v) in decoded_vals.into_iter().enumerate() {
+            let mut sh_vec = Vec::with_capacity(dec_v.len());
+            for (pos, v_k) in dec_v.into_iter().enumerate() {
+                sh_vec.push(self.spdz_add_public(v_k, r_shares_batch[idx][pos]));
+            }
+            out_batch.push(sh_vec);
+        }
+        Ok(out_batch)
+    }
+
+    /// **Batched `S2E` Masked Public Encryption (`s2e_encrypt_slots_batch`)**:
+    /// Parallelizes all `3 * B` custodian RLWE mask encryptions across cores, verifies ALL opened
+    /// differences in a single commit-then-open `spdz_mac_check` BEFORE admitting any handle into
+    /// `verified_handles`, and encodes + hashes all `B` ciphertexts in `rayon` parallel!
+    pub fn s2e_encrypt_slots_batch(
+        &mut self,
+        batch_slot_shares: &[Vec<(usize, SharedScalar)>],
+        tag: &str,
+    ) -> Result<Vec<(Ct, [u8; 32])>, String> {
+        let b_cnt = batch_slot_shares.len();
+        if b_cnt == 0 {
+            return Ok(Vec::new());
+        }
+        let n = self.params.n;
+        let coef_lists: Vec<Vec<usize>> = batch_slot_shares
+            .iter()
+            .map(|slots| slots.iter().map(|&(k, _)| k).collect())
+            .collect();
+        let (ct_masks, r_shares_batch) =
+            self.generate_crossing_mask_pairs_batch(&coef_lists, false);
+
+        let total_diffs: usize = batch_slot_shares.iter().map(Vec::len).sum();
+        let mut all_diffs = Vec::with_capacity(total_diffs);
+        for (slots, r_shs) in batch_slot_shares.iter().zip(&r_shares_batch) {
+            for (&(_, m_sh), &r_sh) in slots.iter().zip(r_shs) {
+                all_diffs.push(self.spdz_sub(m_sh, r_sh));
+            }
+        }
+        let opened_all = self.spdz_open_batch(&all_diffs, "S2E_BATCH_OPEN");
+        self.spdz_mac_check(tag)?;
+
+        let mut offsets = Vec::with_capacity(b_cnt);
+        let mut cur = 0usize;
+        for slots in batch_slot_shares {
+            offsets.push((cur, cur + slots.len()));
+            cur += slots.len();
+        }
+        let pub_key = &self.pub_key;
+        let results: Vec<(Ct, [u8; 32])> = (0..b_cnt)
+            .into_par_iter()
+            .map(|b| {
+                let (st, end) = offsets[b];
+                let opened_v = &opened_all[st..end];
+                let mut full_v = vec![0u64; n];
+                for (pos, &k) in coef_lists[b].iter().enumerate() {
+                    full_v[k] = opened_v[pos];
+                }
+                let ct = pub_key.add_public_plain(&ct_masks[b], &full_v);
+                let h = ct2_handle(&ct);
+                (ct, h)
+            })
+            .collect();
+
+        for cust in &mut self.custodians {
+            for &(_, h) in &results {
+                cust.register_verified_input_handle(h);
+            }
+        }
+        self.total_s2e_crossings += b_cnt as u64;
+        Ok(results)
     }
 
     /// Open & MAC-verify final output shares `[y_t]` cleanly at the end of a turn.
@@ -2494,4 +3657,91 @@ fn replay_pd_logup_points(
         .collect();
     let z_tab = replay_one(fork_sub(&st, "TAB_TREE", 0), &proof.table_tree);
     (wit_zs, z_tab)
+}
+
+fn compute_pd_batch_fs_context(
+    party_id: usize,
+    tag: &str,
+    ctm_handles: &[[u8; 32]],
+    partial_rns_batch: &[Vec<u64>],
+    key_root: &[u8; 32],
+    pd_root: &[u8; 32],
+) -> [u8; 32] {
+    let part_hashes: Vec<[u8; 32]> = partial_rns_batch
+        .par_iter()
+        .enumerate()
+        .map(|(idx, prns)| {
+            let mut ph = Sha256::new();
+            ph.update(b"DARKGDN_PD_BATCH_PART|");
+            ph.update((idx as u32).to_le_bytes());
+            for &v in prns {
+                ph.update(v.to_le_bytes());
+            }
+            ph.finalize().into()
+        })
+        .collect();
+
+    let mut h = Sha256::new();
+    h.update(b"DARKGDN_R_PD_BATCH_FS_V2|");
+    h.update((party_id as u32).to_le_bytes());
+    h.update((tag.len() as u32).to_le_bytes());
+    h.update(tag.as_bytes());
+    h.update((ctm_handles.len() as u32).to_le_bytes());
+    for ch in ctm_handles {
+        h.update(ch);
+    }
+    h.update(key_root);
+    h.update(pd_root);
+    for ph in &part_hashes {
+        h.update(ph);
+    }
+    h.finalize().into()
+}
+
+fn derive_pd_batch_point(ctx: &[u8; 32], rep: usize, q: u64) -> u64 {
+    let mut sub = 0u64;
+    loop {
+        let mut h = Sha256::new();
+        h.update(b"PD_BATCH_PT_V2|");
+        h.update(ctx);
+        h.update((rep as u32).to_le_bytes());
+        h.update(q.to_le_bytes());
+        h.update(sub.to_le_bytes());
+        let d: [u8; 32] = h.finalize().into();
+        for &ch in d.as_chunks::<8>().0 {
+            let cand = u64::from_le_bytes(ch) & ((1u64 << 61) - 1);
+            if cand < q {
+                return cand;
+            }
+        }
+        sub += 1;
+    }
+}
+
+type PdBatchRepMeta = (usize, usize, [[[usize; 3]; 6]; 2], [[[usize; 3]; 4]; 2]);
+
+fn build_pd_batch_v_families(
+    params: &HoistedParams,
+    r_pd_reps: &[[u64; 3]; R_PD_BATCH_REPS],
+) -> (Vec<Vec<u64>>, [PdBatchRepMeta; R_PD_BATCH_REPS]) {
+    let mut v_fams = Vec::with_capacity(R_PD_BATCH_REPS * 62);
+    let meta: [PdBatchRepMeta; R_PD_BATCH_REPS] = std::array::from_fn(|rep| {
+        let base_off = v_fams.len();
+        let (sub_vf, mut e_map, mut k_map) = build_pd_v_families(params, &r_pd_reps[rep]);
+        for li in 0..2 {
+            for slot in &mut e_map[li] {
+                for b in slot.iter_mut() {
+                    *b += base_off;
+                }
+            }
+            for slot in &mut k_map[li] {
+                for b in slot.iter_mut() {
+                    *b += base_off;
+                }
+            }
+        }
+        v_fams.extend(sub_vf);
+        (base_off, base_off + 1, e_map, k_map)
+    });
+    (v_fams, meta)
 }

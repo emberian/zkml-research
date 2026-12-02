@@ -9,12 +9,16 @@ use darkvfhe::cert::{
 use darkvfhe::digits::LiftMode;
 use darkvfhe::logup_gkr::LogUpConfig;
 use darkvfhe::rns_hoist::HoistedEngine;
-use darkvfhe::succinct_pcs::{Ext3, Ext3Field, PcsRng, PcsTranscript, SlotLinearClaim};
+use darkvfhe::succinct_pcs::{
+    ByteReader, Ext3, Ext3Field, Ext5Field, PcsRng, PcsTranscript, SlotLinearClaim,
+};
 use darkvfhe::whir_pcs::{
     commit_persistent_whir_grid, eval_poly_ext3, prove_hoisted_whir, verify_gmask61_rounds,
-    verify_hoisted_whir_bundle, verify_hoisted_whir_bytes, verify_whir_pcs61, GMask61, GMaskSpec61,
-    HoistedWhirBundle, HoistedWhirPcsPayload, WhirCommittedPcs61, WhirOpeningBundle61, WhirShape61,
-    WHIR_BLOWUP, WHIR_T_QUERIES_128,
+    verify_hoisted_whir_bundle, verify_hoisted_whir_bytes, verify_whir_pcs61,
+    verify_whir_pcs61_ext5, GMask61, GMask61Ext5, GMaskSpec61, HoistedWhirBundle,
+    HoistedWhirPcsPayload, WhirCommittedPcs61, WhirCommittedPcs61Ext5, WhirOpeningBundle61,
+    WhirOpeningBundle61Ext5, WhirShape61, WHIR_BLOWUP, WHIR_EXT5_BLOWUP, WHIR_EXT5_T_QUERIES_266,
+    WHIR_T_QUERIES_128,
 };
 use darkvfhe::{FastPrime61, HoistedParams};
 use rayon::prelude::*;
@@ -879,4 +883,115 @@ fn test_hoisted_whir_n8192_scaling_d64_to_d4096() {
         drop(a_pre_whir);
         drop(a_pcs_whir);
     }
+}
+
+/// 4. Quintic `Ext5` (`GF(qp[0])[X]/(X^5 - 3)`) + `Digest400` + `GMask61Ext5` + Johnson-Radius
+///    `WhirCommittedPcs61Ext5` (`>= 266`-bit RBR / `>= 128`-bit `[CDHZ25]` QROM) Roundtrip & Tamper Falsifiers!
+#[test]
+fn test_quintic_ext5_whir_pcs61_jbr266_qrom128_roundtrip_and_falsifiers() {
+    let params = HoistedParams::n8192();
+    let fp = params.fp[0];
+    let ef5 = Ext5Field::new(fp);
+    assert_eq!(
+        (ef5.c1, ef5.c0),
+        (0, 3),
+        "qp[0] must use pure binomial X^5 - 3"
+    );
+
+    let log_n = 8usize;
+    let n = 1usize << log_n; // 256
+    let witness: Vec<u64> = (0..16 * n)
+        .map(|i| (i as u64 * 1_000_003 + 17) % fp.p)
+        .collect();
+    let mut rng = PcsRng::from_seed([0x7Eu8; 32]);
+    let gm_specs = vec![GMaskSpec61::new("ext5_sc", log_n, 2)];
+    let gmask5 = GMask61Ext5::sample(ef5, gm_specs.clone(), &mut rng);
+    let gm_slots = gmask5.num_slots(n);
+    let mut pcs_data = vec![0u64; (16 + gm_slots) * n];
+    pcs_data[..16 * n].copy_from_slice(&witness);
+    gmask5.write_to_slots(&mut pcs_data[16 * n..], n);
+
+    let pcs5 = WhirCommittedPcs61Ext5::commit_with_rng(
+        fp,
+        &pcs_data,
+        log_n,
+        WHIR_EXT5_T_QUERIES_266,
+        WHIR_EXT5_BLOWUP,
+        rng,
+    );
+    let (rbr_b, qrom_b, alg_b) = pcs5.shape.soundness_bits();
+    assert!(
+        rbr_b >= 266.0 && qrom_b >= 128.0 && alg_b >= 266.0,
+        "WhirPcs61Ext5 must clear >=266b RBR & >=128b QROM: got rbr={rbr_b:.2}, qrom={qrom_b:.2}, alg={alg_b:.2}"
+    );
+
+    let v0: Vec<u64> = (0..n).map(|j| fp.pow(7, j as u64)).collect();
+    let rhs0 = fp.dot(&pcs_data[0..n], &v0);
+    let v_fams = vec![v0];
+    let claims = vec![SlotLinearClaim::single_vec(0, vec![(0, 1)], rhs0)];
+    let ctx = [0xC5u8; 50];
+
+    let bundle5 = pcs5.open_whir_slot_claims(log_n, &v_fams, &claims, &ctx);
+    let mut wire = Vec::new();
+    bundle5.to_bytes(fp.p, &mut wire);
+    let mut rdr = ByteReader::new(&wire);
+    let decoded5 = WhirOpeningBundle61Ext5::from_bytes(&mut rdr, fp.p).expect("decode Ext5 bundle");
+    assert!(rdr.is_eof());
+
+    verify_whir_pcs61_ext5(
+        &fp,
+        &pcs5.shape,
+        &pcs5.root,
+        log_n,
+        &v_fams,
+        &claims,
+        &ctx,
+        &decoded5,
+    )
+    .expect("honest WhirCommittedPcs61Ext5 opening must verify");
+
+    // Falsifier A: Tamper `s0_tree_nonce`:
+    let mut bad_nonce = decoded5.clone();
+    bad_nonce.proof.s0_tree_nonce[0] ^= 0x01;
+    assert!(verify_whir_pcs61_ext5(
+        &fp,
+        &pcs5.shape,
+        &pcs5.root,
+        log_n,
+        &v_fams,
+        &claims,
+        &ctx,
+        &bad_nonce
+    )
+    .is_err());
+
+    // Falsifier B: Tamper `Digest400` sibling:
+    let mut bad_sib = decoded5.clone();
+    bad_sib.proof.s0_siblings[0][49] ^= 0x80;
+    assert!(verify_whir_pcs61_ext5(
+        &fp,
+        &pcs5.shape,
+        &pcs5.root,
+        log_n,
+        &v_fams,
+        &claims,
+        &ctx,
+        &bad_sib
+    )
+    .is_err());
+
+    // Falsifier C: Tamper `Ext5` OOD evaluation limb 4:
+    let mut bad_ood = decoded5;
+    bad_ood.proof.final_ood_eval[4] = fp.add(bad_ood.proof.final_ood_eval[4], 1);
+    assert!(verify_whir_pcs61_ext5(
+        &fp,
+        &pcs5.shape,
+        &pcs5.root,
+        log_n,
+        &v_fams,
+        &claims,
+        &ctx,
+        &bad_ood
+    )
+    .is_err());
 }
