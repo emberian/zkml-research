@@ -1,0 +1,382 @@
+[
+ {
+  "gen": "v5e",
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n256_K512",
+  "params": {
+   "n": 256,
+   "K": 512
+  },
+  "bound_us": 807.26,
+  "bound_unit": "vpu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 59531264,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 717193216,
+  "xla_scoped_vmem_bytes": 14315520,
+  "xla_est_cycles": 9602851,
+  "xla_compiler_est_us": 6401.9,
+  "xla_pct_of_bound": 12.6,
+  "xla_n_fusions": 52,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 40,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 120329280,
+   "pad @ standalone fusion (HBM pass)": 8,
+   "pad @ standalone fusion (HBM pass) bytes": 150994944,
+   "copy @ standalone fusion (HBM pass)": 7,
+   "copy @ standalone fusion (HBM pass) bytes": 44826624,
+   "copy @ prefetch HBM->VMEM": 19,
+   "copy @ prefetch HBM->VMEM bytes": 19759104,
+   "copy @ ENTRY (HBM pass)": 2,
+   "copy @ ENTRY (HBM pass) bytes": 21233664,
+   "custom-call": 7
+  }
+ },
+ {
+  "gen": "v5e",
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n512_K1024",
+  "params": {
+   "n": 512,
+   "K": 1024
+  },
+  "bound_us": 6030.72,
+  "bound_unit": "vpu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 59531264,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 3897573376,
+  "xla_scoped_vmem_bytes": 16633856,
+  "xla_est_cycles": 71889795,
+  "xla_compiler_est_us": 47926.53,
+  "xla_pct_of_bound": 12.6,
+  "xla_n_fusions": 94,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 74,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 514331712,
+   "pad @ standalone fusion (HBM pass)": 8,
+   "pad @ standalone fusion (HBM pass) bytes": 603979776,
+   "copy @ standalone fusion (HBM pass)": 9,
+   "copy @ standalone fusion (HBM pass) bytes": 212336640,
+   "copy @ ENTRY (HBM pass)": 2,
+   "copy @ ENTRY (HBM pass) bytes": 80216064,
+   "copy @ prefetch HBM->VMEM": 37,
+   "copy @ prefetch HBM->VMEM bytes": 79036416,
+   "custom-call": 17
+  }
+ },
+ {
+  "gen": "v5e",
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n256_A5",
+  "params": {
+   "n": 256,
+   "A_aut": 5
+  },
+  "bound_us": 4396.03,
+  "bound_unit": "vpu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 17326080,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 3868278784,
+  "xla_scoped_vmem_bytes": 16257024,
+  "xla_est_cycles": 153689846,
+  "xla_compiler_est_us": 102459.9,
+  "xla_pct_of_bound": 4.3,
+  "xla_n_fusions": 216,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 52,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 981467136,
+   "copy @ standalone fusion (HBM pass)": 176,
+   "copy @ standalone fusion (HBM pass) bytes": 3321888768,
+   "pad @ standalone fusion (HBM pass)": 168,
+   "pad @ standalone fusion (HBM pass) bytes": 3925868544,
+   "custom-call": 105,
+   "copy @ ENTRY (HBM pass)": 95,
+   "copy @ ENTRY (HBM pass) bytes": 6058934272,
+   "copy @ prefetch HBM->VMEM": 90,
+   "copy @ prefetch HBM->VMEM bytes": 3567255552
+  }
+ },
+ {
+  "gen": "v5e",
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n512_A5",
+  "params": {
+   "n": 512,
+   "A_aut": 5
+  },
+  "bound_us": 8792.06,
+  "bound_unit": "vpu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 17326080,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 7907852288,
+  "xla_scoped_vmem_bytes": 16220160,
+  "xla_est_cycles": 331891956,
+  "xla_compiler_est_us": 221261.3,
+  "xla_pct_of_bound": 4.0,
+  "xla_n_fusions": 216,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 52,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 1962934272,
+   "copy @ standalone fusion (HBM pass)": 176,
+   "copy @ standalone fusion (HBM pass) bytes": 6643777536,
+   "pad @ standalone fusion (HBM pass)": 168,
+   "pad @ standalone fusion (HBM pass) bytes": 7851737088,
+   "custom-call": 89,
+   "copy @ ENTRY (HBM pass)": 133,
+   "copy @ ENTRY (HBM pass) bytes": 17289183232,
+   "copy @ prefetch HBM->VMEM": 52,
+   "copy @ prefetch HBM->VMEM bytes": 1962934272
+  }
+ },
+ {
+  "gen": "v5e",
+  "kernel": "sumcheck_fp61_ext5",
+  "cfg": "H2p20",
+  "params": {
+   "H": 1048576
+  },
+  "bound_us": 1907.66,
+  "bound_unit": "mxu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 29917184,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 571490304,
+  "xla_scoped_vmem_bytes": 13631488,
+  "xla_est_cycles": 58113930,
+  "xla_compiler_est_us": 38742.62,
+  "xla_pct_of_bound": 4.9,
+  "xla_n_fusions": 186,
+  "xla_summary": {
+   "copy @ standalone fusion (HBM pass)": 81,
+   "copy @ standalone fusion (HBM pass) bytes": 922746880,
+   "custom-call": 33,
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 79,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 635699200,
+   "pad @ standalone fusion (HBM pass)": 16,
+   "pad @ standalone fusion (HBM pass) bytes": 356931584,
+   "MXU underfill": 75,
+   "copy @ prefetch HBM->VMEM": 51,
+   "copy @ prefetch HBM->VMEM bytes": 1166047232,
+   "copy @ ENTRY (HBM pass)": 31,
+   "copy @ ENTRY (HBM pass) bytes": 889223168
+  }
+ },
+ {
+  "gen": "v6e",
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n256_K512",
+  "params": {
+   "n": 256,
+   "K": 512
+  },
+  "bound_us": 44.64,
+  "bound_unit": "mxu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 54280192,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 552189952,
+  "xla_scoped_vmem_bytes": 27570176,
+  "xla_est_cycles": 3721924,
+  "xla_compiler_est_us": 1060.52,
+  "xla_pct_of_bound": 4.2,
+  "xla_n_fusions": 54,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 39,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 132125760,
+   "pad @ standalone fusion (HBM pass)": 8,
+   "pad @ standalone fusion (HBM pass) bytes": 150994944,
+   "copy @ standalone fusion (HBM pass)": 5,
+   "copy @ standalone fusion (HBM pass) bytes": 37748736,
+   "copy @ prefetch HBM->VMEM": 9,
+   "copy @ prefetch HBM->VMEM bytes": 19169280,
+   "copy @ ENTRY (HBM pass)": 16,
+   "copy @ ENTRY (HBM pass) bytes": 589824,
+   "custom-call": 3
+  }
+ },
+ {
+  "gen": "v6e",
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n512_K1024",
+  "params": {
+   "n": 512,
+   "K": 1024
+  },
+  "bound_us": 346.63,
+  "bound_unit": "mxu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 54280192,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 4888428544,
+  "xla_scoped_vmem_bytes": 32748544,
+  "xla_est_cycles": 20989706,
+  "xla_compiler_est_us": 5980.79,
+  "xla_pct_of_bound": 5.8,
+  "xla_n_fusions": 96,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 71,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 528487488,
+   "pad @ standalone fusion (HBM pass)": 8,
+   "pad @ standalone fusion (HBM pass) bytes": 603979776,
+   "copy @ standalone fusion (HBM pass)": 5,
+   "copy @ standalone fusion (HBM pass) bytes": 150994944,
+   "copy @ prefetch HBM->VMEM": 17,
+   "copy @ prefetch HBM->VMEM bytes": 76677120,
+   "copy @ ENTRY (HBM pass)": 32,
+   "copy @ ENTRY (HBM pass) bytes": 2359296,
+   "custom-call": 18
+  }
+ },
+ {
+  "gen": "v6e",
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n256_A5",
+  "params": {
+   "n": 256,
+   "A_aut": 5
+  },
+  "bound_us": 1310.43,
+  "bound_unit": "hbm",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 18190336,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 1862189056,
+  "xla_scoped_vmem_bytes": 30670848,
+  "xla_est_cycles": 103263950,
+  "xla_compiler_est_us": 29423.94,
+  "xla_pct_of_bound": 4.5,
+  "xla_n_fusions": 224,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 52,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 981467136,
+   "copy @ standalone fusion (HBM pass)": 256,
+   "copy @ standalone fusion (HBM pass) bytes": 5284823040,
+   "pad @ standalone fusion (HBM pass)": 168,
+   "pad @ standalone fusion (HBM pass) bytes": 3925868544,
+   "custom-call": 192,
+   "copy @ ENTRY (HBM pass)": 120,
+   "copy @ ENTRY (HBM pass) bytes": 4284743680,
+   "copy @ prefetch HBM->VMEM": 74,
+   "copy @ prefetch HBM->VMEM bytes": 1962934272
+  }
+ },
+ {
+  "gen": "v6e",
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n512_A5",
+  "params": {
+   "n": 512,
+   "A_aut": 5
+  },
+  "bound_us": 2619.84,
+  "bound_unit": "hbm",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 18190336,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 3835920384,
+  "xla_scoped_vmem_bytes": 32030720,
+  "xla_est_cycles": 253064293,
+  "xla_compiler_est_us": 72107.92,
+  "xla_pct_of_bound": 3.6,
+  "xla_n_fusions": 224,
+  "xla_summary": {
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 52,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 1962934272,
+   "copy @ standalone fusion (HBM pass)": 256,
+   "copy @ standalone fusion (HBM pass) bytes": 10569646080,
+   "pad @ standalone fusion (HBM pass)": 168,
+   "pad @ standalone fusion (HBM pass) bytes": 7851737088,
+   "custom-call": 91,
+   "copy @ prefetch HBM->VMEM": 65,
+   "copy @ prefetch HBM->VMEM bytes": 2453667840,
+   "copy @ ENTRY (HBM pass)": 129,
+   "copy @ ENTRY (HBM pass) bytes": 10041425920
+  }
+ },
+ {
+  "gen": "v6e",
+  "kernel": "sumcheck_fp61_ext5",
+  "cfg": "H2p20",
+  "params": {
+   "H": 1048576
+  },
+  "bound_us": 408.49,
+  "bound_unit": "mxu",
+  "pallas_temp_bytes": 0,
+  "pallas_scoped_vmem_bytes": 31399936,
+  "pallas_lint_issues": [
+   []
+  ],
+  "pallas_summary": {
+   "custom-call": 1
+  },
+  "xla_temp_bytes": 639533056,
+  "xla_scoped_vmem_bytes": 29982720,
+  "xla_est_cycles": 41235474,
+  "xla_compiler_est_us": 11749.6,
+  "xla_pct_of_bound": 3.5,
+  "xla_n_fusions": 194,
+  "xla_summary": {
+   "copy @ standalone fusion (HBM pass)": 97,
+   "copy @ standalone fusion (HBM pass) bytes": 1593835520,
+   "custom-call": 51,
+   "copy @ in-MXU-fusion (VMEM, on the fly)": 83,
+   "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 803471360,
+   "pad @ standalone fusion (HBM pass)": 16,
+   "pad @ standalone fusion (HBM pass) bytes": 356931584,
+   "MXU underfill": 75,
+   "copy @ prefetch HBM->VMEM": 53,
+   "copy @ prefetch HBM->VMEM bytes": 1207990272,
+   "copy @ ENTRY (HBM pass)": 57,
+   "copy @ ENTRY (HBM pass) bytes": 1350596608
+  }
+ }
+]

@@ -1,0 +1,4492 @@
+[
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "gateup_T256",
+  "gen": "v5e",
+  "params": {
+   "T": 256,
+   "K": 2880,
+   "N": 5760
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 4246732800,
+    "mxu_int8@pad": 4341104640
+   },
+   "vpu_elems": {},
+   "vpu_by_op": {},
+   "move_elems": 0,
+   "hbm_in": 17326080,
+   "hbm_out": 5898240,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 2.8322341463414633e-05,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 2.2036064162436547e-05,
+    "vpu": 0.0,
+    "hbm": 2.8322341463414633e-05
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 2.15570192893401e-05
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     1,
+     45,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[2880, 5760]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       128
+      ],
+      "bytes": 131072
+     }
+    ],
+    "vmem_bytes_double_buffered": 2605056,
+    "vmem_limit": 16777216,
+    "steps": 45,
+    "macs_per_step": 94371840
+   },
+   {
+    "name": "None",
+    "grid": [
+     1,
+     1,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[256, 128]",
+      "block": [
+       256,
+       128
+      ],
+      "bytes": 131072
+     }
+    ],
+    "vmem_bytes_double_buffered": 2605056,
+    "vmem_limit": 16777216,
+    "steps": 1,
+    "macs_per_step": 94371840
+   }
+  ],
+  "compile_s": 0.2,
+  "cost_analysis": {
+   "flops": 65536.0,
+   "bytes accessed": 13680640.0,
+   "optimal_seconds": 1.8545981220086105e-05
+  },
+  "memory": {
+   "argument_size_in_bytes": 17694720,
+   "output_size_in_bytes": 5898240,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1332736
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 737280,
+    "custom-call": 2,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 5898240
+   },
+   "est_cycles_entry": 13526,
+   "scoped_vmem_max": 999424,
+   "async_prefetch": 0,
+   "n_instructions": 18,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 2671,
+     "calls": "fused_computation.1"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 737280,
+     "line": "%copy.x_ref = s8[256,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"32\",\"23\"],\"input_w"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(8,128)}"
+     ],
+     "bytes": 5898240,
+     "line": "%copy.4 = s32[256,5760]{1,0:T(8,128)} copy(%f.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operands"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "gateup_T2048",
+  "gen": "v5e",
+  "params": {
+   "T": 2048,
+   "K": 2880,
+   "N": 5760
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 33973862400,
+    "mxu_int8@pad": 34728837120
+   },
+   "vpu_elems": {},
+   "vpu_by_op": {},
+   "move_elems": 0,
+   "hbm_in": 22487040,
+   "hbm_out": 47185920,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00017628851329949238,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 0.00017628851329949238,
+    "vpu": 0.0,
+    "hbm": 8.496702439024391e-05
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0001724561543147208
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     45,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 5760]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 5760]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 180,
+    "macs_per_step": 188743680
+   },
+   {
+    "name": "None",
+    "grid": [
+     4,
+     1,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 128]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 4,
+    "macs_per_step": 188743680
+   }
+  ],
+  "compile_s": 0.1,
+  "cost_analysis": {
+   "flops": 524288.0,
+   "bytes accessed": 109445120.0,
+   "optimal_seconds": 0.00014836784976068884
+  },
+  "memory": {
+   "argument_size_in_bytes": 22855680,
+   "output_size_in_bytes": 47185920,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1488384
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 5898240,
+    "custom-call": 2,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 47185920
+   },
+   "est_cycles_entry": 85484,
+   "scoped_vmem_max": 2097152,
+   "async_prefetch": 0,
+   "n_instructions": 18,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 8660,
+     "calls": "fused_computation.1"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 5898240,
+     "line": "%copy.x_ref = s8[2048,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"128\",\"8\"],\"input_"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(8,128)}"
+     ],
+     "bytes": 47185920,
+     "line": "%copy.4 = s32[2048,5760]{1,0:T(8,128)} copy(%f.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operand"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "down_T2048",
+  "gen": "v5e",
+  "params": {
+   "T": 2048,
+   "K": 2880,
+   "N": 2944
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 17364418560,
+    "mxu_int8@pad": 17750294528
+   },
+   "vpu_elems": {},
+   "vpu_by_op": {},
+   "move_elems": 0,
+   "hbm_in": 14376960,
+   "hbm_out": 24117248,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 9.010301790862944e-05,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 9.010301790862944e-05,
+    "vpu": 0.0,
+    "hbm": 4.6944156097560974e-05
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 8.814425664974619e-05
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     23,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 2944]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 2944]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 92,
+    "macs_per_step": 188743680
+   },
+   {
+    "name": "None",
+    "grid": [
+     4,
+     1,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 128]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 4,
+    "macs_per_step": 188743680
+   }
+  ],
+  "compile_s": 0.2,
+  "cost_analysis": {
+   "flops": 524288.0,
+   "bytes accessed": 63307776.0,
+   "optimal_seconds": 8.582236478105187e-05
+  },
+  "memory": {
+   "argument_size_in_bytes": 14745600,
+   "output_size_in_bytes": 24117248,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1488384
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 5898240,
+    "custom-call": 2,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 24117248
+   },
+   "est_cycles_entry": 85484,
+   "scoped_vmem_max": 2097152,
+   "async_prefetch": 0,
+   "n_instructions": 18,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 8660,
+     "calls": "fused_computation.1"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 5898240,
+     "line": "%copy.x_ref = s8[2048,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"128\",\"8\"],\"input_"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(8,128)}"
+     ],
+     "bytes": 24117248,
+     "line": "%copy.4 = s32[2048,2944]{1,0:T(8,128)} copy(%f.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operand"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "gateup_T256_packed",
+  "gen": "v5e",
+  "params": {
+   "T": 256,
+   "K": 2880,
+   "N": 5760,
+   "packed": true
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 4246732800,
+    "mxu_int8@pad": 4341104640
+   },
+   "vpu_elems": {
+    "32": 19445761
+   },
+   "vpu_by_op": {
+    "convert:ui8": 16220160,
+    "add:i32": 1474561,
+    "convert:i8": 875520,
+    "reduce:i32": 875520
+   },
+   "move_elems": 34283520,
+   "hbm_in": 10091520,
+   "hbm_out": 5898240,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 2.2036064162436547e-05,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 2.2036064162436547e-05,
+    "vpu": 3.1650001627604168e-06,
+    "hbm": 1.9499707317073172e-05
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 2.15570192893401e-05
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     11
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "uint8[2880, 2816]",
+      "block": [
+       2880,
+       256
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[90, 2816, 2]",
+      "block": [
+       90,
+       256,
+       2
+      ],
+      "bytes": 46080
+     },
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       512
+      ],
+      "bytes": 524288
+     }
+    ],
+    "vmem_bytes_double_buffered": 4089856,
+    "vmem_limit": 67108864,
+    "steps": 11,
+    "macs_per_step": 377487360
+   },
+   {
+    "name": "None",
+    "grid": [
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 128"
+    ],
+    "blocks": [
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       5760
+      ],
+      "bytes": 5898240
+     },
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       128
+      ],
+      "bytes": 131072
+     }
+    ],
+    "vmem_bytes_double_buffered": 15007744,
+    "vmem_limit": 16777216,
+    "steps": 1,
+    "macs_per_step": 188743680
+   }
+  ],
+  "compile_s": 2.5,
+  "cost_analysis": {
+   "flops": -1.0,
+   "bytes accessed": 61762560.0,
+   "optimal_seconds": -0.9999163746833801
+  },
+  "memory": {
+   "argument_size_in_bytes": 10125312,
+   "output_size_in_bytes": 5898240,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 2499584
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 2,
+    "copy @ prefetch HBM->VMEM bytes": 1244160,
+    "custom-call": 3
+   },
+   "est_cycles_entry": 129835,
+   "scoped_vmem_max": 18468864,
+   "async_prefetch": 2,
+   "n_instructions": 22,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 737280,
+     "line": "%copy.1.x_ref = s8[256,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"32\",\"23\"],\"input"
+    },
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{2,1,0:T(8,128)(4,1)S(1)}"
+     ],
+     "bytes": 506880,
+     "line": "%copy.2.s_ref = s8[90,2816,2]{2,1,0:T(8,128)(4,1)S(1)} copy(%s_ref), sharding={mesh[], [{}, {}, {}]}, metadata={op_name=\"sh\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"8\",\"80\",\"1\""
+    },
+    {
+     "kind": "custom-call",
+     "target": "ConcatBitcast",
+     "where": "main.1"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "rns_ntt61",
+  "cfg": "N8192_B1024",
+  "gen": "v5e",
+  "params": {
+   "B": 1024,
+   "N": 8192,
+   "N1": 64
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 103079215104,
+    "mxu_int8@pad": 103079215104
+   },
+   "vpu_elems": {
+    "32": 3288334464
+   },
+   "vpu_by_op": {
+    "add:i32": 838860816,
+    "and:i32": 553648128,
+    "shift_right_arithmetic:i32": 536870912,
+    "select:i32": 402653200,
+    "subtract:i32": 268435456,
+    "convert:i32": 201326608,
+    "xor:ui8": 134217728,
+    "multiply:i32": 134217728,
+    "multiply:f32": 83886080,
+    "add:f32": 50331648,
+    "compare:i32": 33554480,
+    "floor:f32": 16777216
+   },
+   "move_elems": 3036742176,
+   "hbm_in": 134744064,
+   "hbm_out": 67108864,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.0005352106875,
+   "unit": "vpu",
+   "per_unit_s": {
+    "mxu": 0.0005232447467208122,
+    "vpu": 0.0005352106875,
+    "hbm": 0.00024616210731707316
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0005232447467208122
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     128
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[8, 64, 512]",
+      "block": [
+       8,
+       64,
+       512
+      ],
+      "bytes": 262144
+     },
+     {
+      "array": "int8[8, 1024, 64, 128]",
+      "block": [
+       8,
+       8,
+       64,
+       128
+      ],
+      "bytes": 524288
+     },
+     {
+      "array": "int32[8, 64, 1]",
+      "block": [
+       8,
+       64,
+       1
+      ],
+      "bytes": 2048
+     },
+     {
+      "array": "int8[8, 1024, 64, 128]",
+      "block": [
+       8,
+       8,
+       64,
+       128
+      ],
+      "bytes": 524288
+     }
+    ],
+    "vmem_bytes_double_buffered": 2625536,
+    "vmem_limit": 16777216,
+    "steps": 128,
+    "macs_per_step": 268435456
+   },
+   {
+    "name": "None",
+    "grid": [
+     8,
+     4
+    ],
+    "issues": [
+     "R1 block (8, 256, 8, 128): int8 packs 32 rows per tile; 8 pads"
+    ],
+    "blocks": [
+     {
+      "array": "int8[8, 1024, 64, 128]",
+      "block": [
+       8,
+       256,
+       8,
+       128
+      ],
+      "bytes": 2097152
+     },
+     {
+      "array": "int8[64, 8, 128, 1024]",
+      "block": [
+       8,
+       8,
+       128,
+       1024
+      ],
+      "bytes": 8388608
+     },
+     {
+      "array": "int32[64, 8, 128]",
+      "block": [
+       8,
+       8,
+       128
+      ],
+      "bytes": 32768
+     },
+     {
+      "array": "int8[64, 8, 1024, 128]",
+      "block": [
+       8,
+       8,
+       256,
+       128
+      ],
+      "bytes": 2097152
+     }
+    ],
+    "vmem_bytes_double_buffered": 25231360,
+    "vmem_limit": 100663296,
+    "steps": 32,
+    "macs_per_step": 2147483648
+   }
+  ],
+  "compile_s": 6.5,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": 266240.0,
+   "optimal_seconds": 3.609247869462706e-07
+  },
+  "memory": {
+   "argument_size_in_bytes": 134746112,
+   "output_size_in_bytes": 67108864,
+   "temp_size_in_bytes": 67108864,
+   "generated_code_size_in_bytes": 3504128
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 2048,
+    "custom-call": 2
+   },
+   "est_cycles_entry": 1966,
+   "scoped_vmem_max": 26296320,
+   "async_prefetch": 0,
+   "n_instructions": 8,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{2,1,0:T(8,128)S(1)}"
+     ],
+     "bytes": 2048,
+     "line": "%copy.c_ref = s32[8,64,1]{2,1,0:T(8,128)S(1)} copy(%c_ref), backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"8\",\"8\",\"1\"],\"input_window_bounds\":[\"8\",\"1\",\"1\"],\"estimated_cycles\":\"1966\",\"ite"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "sumcheck_bb4_round",
+  "cfg": "H2p22",
+  "gen": "v5e",
+  "params": {
+   "H": 4194304
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 60129542144,
+    "mxu_int8@pad": 60129542144
+   },
+   "vpu_elems": {
+    "32": 11207180288
+   },
+   "vpu_by_op": {
+    "add:i32": 1744830464,
+    "and:i32": 1140850688,
+    "shift_right_arithmetic:i32": 1073741824,
+    "shift_right_logical:ui32": 671088640,
+    "and:ui32": 671088640,
+    "convert:ui32": 671088640,
+    "xor:ui8": 671088640,
+    "subtract:i32": 536870912,
+    "select:i32": 536870912,
+    "convert:i8": 402653184,
+    "reduce:i32": 402653184,
+    "convert:i32": 335544320
+   },
+   "move_elems": 14126821440,
+   "hbm_in": 536887360,
+   "hbm_out": 269234176,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.0018240853333333334,
+   "unit": "vpu",
+   "per_unit_s": {
+    "mxu": 0.0003052261022538071,
+    "vpu": 0.0018240853333333334,
+    "hbm": 0.0009830750439024391
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0003052261022538071
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     512
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "uint32[4, 2, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 524288
+     },
+     {
+      "array": "uint32[4, 2, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 524288
+     },
+     {
+      "array": "int8[128, 128]",
+      "block": [
+       128,
+       128
+      ],
+      "bytes": 16384
+     },
+     {
+      "array": "int32[4, 32, 1]",
+      "block": [
+       4,
+       32,
+       1
+      ],
+      "bytes": 512
+     },
+     {
+      "array": "uint32[4, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 262144
+     },
+     {
+      "array": "uint32[4, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 262144
+     },
+     {
+      "array": "int32[3, 128, 128]",
+      "block": [
+       3,
+       128,
+       128
+      ],
+      "bytes": 196608
+     },
+     {
+      "array": "int32[3, 128, 128]",
+      "block": [
+       3,
+       128,
+       128
+      ],
+      "bytes": 196608
+     },
+     {
+      "array": "int32[3, 2, 128, 1]",
+      "block": [
+       3,
+       2,
+       128,
+       1
+      ],
+      "bytes": 3072
+     }
+    ],
+    "vmem_bytes_double_buffered": 3972096,
+    "vmem_limit": 100663296,
+    "steps": 512,
+    "macs_per_step": 117440512
+   }
+  ],
+  "compile_s": 0.4,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": 464384.0,
+   "optimal_seconds": 6.295360890362645e-07
+  },
+  "memory": {
+   "argument_size_in_bytes": 536889344,
+   "output_size_in_bytes": 268832256,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1470464
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 512,
+    "custom-call": 1,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 3072
+   },
+   "est_cycles_entry": 3882,
+   "scoped_vmem_max": 4214784,
+   "async_prefetch": 0,
+   "n_instructions": 13,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{2,1,0:T(8,128)S(1)}"
+     ],
+     "bytes": 512,
+     "line": "%copy.c_ref = s32[4,32,1]{2,1,0:T(8,128)S(1)} copy(%c_ref), sharding={mesh[], [{}, {}, {}]}, metadata={op_name=\"C\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"4\",\"4\",\"1\"],\"input_wi"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.1",
+     "layouts": [
+      "{2,3,1,0:T(1,128)}"
+     ],
+     "bytes": 3072,
+     "line": "%copy.1 = s32[3,2,128,1]{2,3,1,0:T(1,128)} copy(%get-tuple-element.4), frontend_attributes={kernel_metadata={}}, metadata={op_name=\"jit(f)/pallas_call\" stack_frame_id=6}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bou"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "freivalds_bb",
+  "cfg": "gateup_T2048",
+  "gen": "v5e",
+  "params": {
+   "T": 2048,
+   "K": 2880,
+   "N": 5760,
+   "s": 2
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 557383680,
+    "mxu_int8@pad": 8934916096
+   },
+   "vpu_elems": {
+    "32": 167770626
+   },
+   "vpu_by_op": {
+    "shift_right_arithmetic:i32": 47580544,
+    "convert:i32": 47297536,
+    "and:i32": 35788928,
+    "subtract:i32": 35627394,
+    "add:i32": 719104,
+    "select:i32": 212480,
+    "multiply:f32": 110720,
+    "multiply:i32": 88576,
+    "shift_left:i32": 88576,
+    "compare:i32": 79616,
+    "add:f32": 66432,
+    "or:i32": 66432
+   },
+   "move_elems": 167384068,
+   "hbm_in": 69903368,
+   "hbm_out": 32768,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 8.528797073170732e-05,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 4.535490404060914e-05,
+    "vpu": 2.73064169921875e-05,
+    "hbm": 8.528797073170732e-05
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 2.8293587817258884e-06
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     3
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int32[2048, 5760]",
+      "block": [
+       512,
+       1920
+      ],
+      "bytes": 3932160
+     },
+     {
+      "array": "int8[4, 5760, 128]",
+      "block": [
+       4,
+       1920,
+       128
+      ],
+      "bytes": 983040
+     },
+     {
+      "array": "int32[2048, 128]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 10354688,
+    "vmem_limit": 16777216,
+    "steps": 12,
+    "macs_per_step": 503316480
+   }
+  ],
+  "compile_s": 0.4,
+  "cost_analysis": {
+   "flops": 361282944.0,
+   "bytes accessed": 123773440.0,
+   "optimal_seconds": -0.9998322129249573
+  },
+  "memory": {
+   "argument_size_in_bytes": 72668672,
+   "output_size_in_bytes": 33280,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1795584
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ in-MXU-fusion (VMEM, on the fly)": 3,
+    "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 22510080,
+    "MXU underfill": 2,
+    "pad @ standalone fusion (HBM pass)": 4,
+    "pad @ standalone fusion (HBM pass) bytes": 92160,
+    "copy @ standalone fusion (HBM pass)": 2,
+    "copy @ standalone fusion (HBM pass) bytes": 32768,
+    "copy @ prefetch HBM->VMEM": 2,
+    "copy @ prefetch HBM->VMEM bytes": 131072,
+    "custom-call": 2
+   },
+   "est_cycles_entry": 33148,
+   "scoped_vmem_max": 10190848,
+   "async_prefetch": 3,
+   "n_instructions": 530,
+   "entry_fusions": [
+    {
+     "kind": "kOutput",
+     "est_cycles": 7700,
+     "calls": "fused_computation.89"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2790,
+     "calls": "fused_computation.9"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2301,
+     "calls": "fused_computation.11"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 3043,
+     "calls": "fused_computation.7"
+    },
+    {
+     "kind": "kOutput",
+     "est_cycles": 5732,
+     "calls": "fused_computation"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2263,
+     "calls": "fused_computation.88"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2470,
+     "calls": "fused_computation.81"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 1825,
+     "calls": "fused_computation.87"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2527,
+     "calls": "fused_computation.6"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "in-MXU-fusion (VMEM, on the fly)",
+     "comp": "copy_fusion",
+     "layouts": [
+      "{1,0:T(8,128)(4,1)}"
+     ],
+     "bytes": 16588800,
+     "line": "ROOT %copy.27 = s8[2880,5760]{1,0:T(8,128)(4,1)} copy(%input)"
+    },
+    {
+     "kind": "MXU underfill",
+     "where": "fused_computation.89",
+     "detail": "minor dim 8 not a multiple of 128",
+     "line": "ROOT %convolution.3 = s32[2880,8]{0,1:T(8,128)S(1)} convolution(%fusion.48, %fusion.49), dim_labels=bf_io->bf, metadata={op_name=\"jit(f)/dot_general\" stack_frame_id=137}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.7",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.7 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_3.172, %constant.120), padding=0_0x0_3x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=50}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.7",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.6 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_2.251, %constant.120), padding=0_0x1_2x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=50}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.7",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.5 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_1.317, %constant.120), padding=0_0x2_1x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=50}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.7",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.4 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_0.14, %constant.120), padding=0_0x3_0x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=50}"
+    },
+    {
+     "kind": "copy",
+     "where": "in-MXU-fusion (VMEM, on the fly)",
+     "comp": "copy_fusion.1",
+     "layouts": [
+      "{0,1:T(8,128)(4,1)}"
+     ],
+     "bytes": 5898240,
+     "line": "ROOT %copy.28 = s8[2048,2880]{0,1:T(8,128)(4,1)} copy(%input.1)"
+    },
+    {
+     "kind": "copy",
+     "where": "in-MXU-fusion (VMEM, on the fly)",
+     "comp": "fused_computation.21",
+     "layouts": [
+      "{2,0,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "ROOT %copy.18 = s8[4,2,2880]{2,0,1:T(4,128)(4,1)} copy(%param_0.61), metadata={op_name=\"jit(f)/dot_general\" stack_frame_id=97}"
+    },
+    {
+     "kind": "MXU underfill",
+     "where": "fused_computation",
+     "detail": "minor dim 2 not a multiple of 128",
+     "line": "ROOT %convolution.2 = s32[2048,4,2]{0,1,2:T(4,128)S(1)} convolution(%fusion.1, %fusion.15), window={size=2 pad=1_1 rhs_reversal=1}, dim_labels=bf0_o0i->bf0, metadata={op_name=\"jit(f)/dot_general\" stac"
+    },
+    {
+     "kind": "copy",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.81",
+     "layouts": [
+      "{0,2,1:T(2,128)}"
+     ],
+     "bytes": 16384,
+     "line": "%copy.26 = s32[2048,1,2]{0,2,1:T(2,128)} copy(%param_1.313), metadata={op_name=\"jit(f)/slice\" stack_frame_id=99}"
+    },
+    {
+     "kind": "copy",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.81",
+     "layouts": [
+      "{0,2,1:T(2,128)}"
+     ],
+     "bytes": 16384,
+     "line": "%copy.24 = s32[2048,1,2]{0,2,1:T(2,128)} copy(%param_0.268)"
+    },
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.3",
+     "layouts": [
+      "{0,2,1:T(2,128)S(1)}"
+     ],
+     "bytes": 65536,
+     "line": "%copy.10 = s32[2048,4,2]{0,2,1:T(2,128)S(1)} copy(%fusion), metadata={op_name=\"jit(f)/dot_general\" stack_frame_id=97}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"4\",\"1\",\"16\"],\"input"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n256_K512",
+  "gen": "v5e",
+  "params": {
+   "n": 256,
+   "K": 512
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 40013660160,
+    "mxu_int8@pad": 41070624768
+   },
+   "vpu_elems": {
+    "32": 4959830016
+   },
+   "vpu_by_op": {
+    "add:i32": 1613758464,
+    "shift_right_arithmetic:i32": 764411904,
+    "and:i32": 759693312,
+    "subtract:i32": 386924544,
+    "select:i32": 311427072,
+    "convert:i32": 240648192,
+    "multiply:f32": 235929600,
+    "add:f32": 169869312,
+    "multiply:i32": 169869312,
+    "compare:i32": 75497472,
+    "shift_left:i32": 61931520,
+    "convert:i8": 37748736
+   },
+   "move_elems": 3649388760,
+   "hbm_in": 37754208,
+   "hbm_out": 18874368,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.000807264,
+   "unit": "vpu",
+   "per_unit_s": {
+    "mxu": 0.00020848032877157361,
+    "vpu": 0.000807264,
+    "hbm": 6.905923902439025e-05
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0002031150261928934
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     2,
+     2,
+     2
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[4, 18, 512, 512]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[4, 18, 512, 512]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[256, 256]",
+      "block": [
+       256,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int32[4, 32, 256]",
+      "block": [
+       4,
+       32,
+       256
+      ],
+      "bytes": 131072
+     },
+     {
+      "array": "int8[4, 18, 512, 512]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     }
+    ],
+    "vmem_bytes_double_buffered": 33423360,
+    "vmem_limit": 67108864,
+    "steps": 8,
+    "macs_per_step": 9126805504
+   }
+  ],
+  "compile_s": 29.3,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 37945344,
+   "output_size_in_bytes": 18874368,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 16784896
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 59531264,
+   "async_prefetch": 0,
+   "n_instructions": 5,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n512_K1024",
+  "gen": "v5e",
+  "params": {
+   "n": 512,
+   "K": 1024
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 314673463296,
+    "mxu_int8@pad": 318901321728
+   },
+   "vpu_elems": {
+    "32": 37052743680
+   },
+   "vpu_by_op": {
+    "add:i32": 12419334144,
+    "shift_right_arithmetic:i32": 5737807872,
+    "and:i32": 5681184768,
+    "subtract:i32": 2793406464,
+    "select:i32": 2340421632,
+    "multiply:f32": 1774190592,
+    "convert:i32": 1679818752,
+    "add:f32": 1283457024,
+    "multiply:i32": 1283457024,
+    "compare:i32": 566231040,
+    "shift_left:i32": 474218496,
+    "floor:f32": 245366784
+   },
+   "move_elems": 25657934040,
+   "hbm_in": 151000416,
+   "hbm_out": 75497472,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00603072,
+   "unit": "vpu",
+   "per_unit_s": {
+    "mxu": 0.0016187884351675126,
+    "vpu": 0.00603072,
+    "hbm": 0.0002762169365853659
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.001597327224852792
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     4,
+     4
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[4, 18, 1024, 1024]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[4, 18, 1024, 1024]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[256, 256]",
+      "block": [
+       256,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int32[4, 32, 256]",
+      "block": [
+       4,
+       32,
+       256
+      ],
+      "bytes": 131072
+     },
+     {
+      "array": "int8[4, 18, 1024, 1024]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     }
+    ],
+    "vmem_bytes_double_buffered": 33423360,
+    "vmem_limit": 67108864,
+    "steps": 64,
+    "macs_per_step": 9126805504
+   }
+  ],
+  "compile_s": 30.2,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 151191552,
+   "output_size_in_bytes": 75497472,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 16784896
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 59531264,
+   "async_prefetch": 0,
+   "n_instructions": 5,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n256_A5",
+  "gen": "v5e",
+  "params": {
+   "n": 256,
+   "A_aut": 5
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 251255586816,
+    "mxu_int8@pad": 251255586816
+   },
+   "vpu_elems": {
+    "32": 27009220608
+   },
+   "vpu_by_op": {
+    "add:i32": 6426722304,
+    "and:i32": 4359979008,
+    "shift_right_arithmetic:i32": 4114612224,
+    "subtract:i32": 2802843648,
+    "convert:i32": 2019557376,
+    "select:i32": 2010120192,
+    "multiply:f32": 1472200704,
+    "add:f32": 981467136,
+    "multiply:i32": 981467136,
+    "compare:i32": 537919488,
+    "shift_left:i32": 528482304,
+    "or:i32": 283115520
+   },
+   "move_elems": 28208791592,
+   "hbm_in": 1907949568,
+   "hbm_out": 188743680,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.004396032,
+   "unit": "vpu",
+   "per_unit_s": {
+    "mxu": 0.0012754090701319798,
+    "vpu": 0.004396032,
+    "hbm": 0.0025569429853658536
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0012754090701319798
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     288
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[288, 16, 4, 4, 256]",
+      "block": [
+       1,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int8[288, 5, 2, 2, 256, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       256,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int32[288, 5, 2, 2, 4, 64, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       4,
+       64,
+       256
+      ],
+      "bytes": 5242880
+     },
+     {
+      "array": "int8[5, 256, 256]",
+      "block": [
+       5,
+       256,
+       256
+      ],
+      "bytes": 327680
+     },
+     {
+      "array": "int32[5, 4, 64, 256]",
+      "block": [
+       5,
+       4,
+       64,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[288, 5, 2, 16, 4, 4, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 655360
+     }
+    ],
+    "vmem_bytes_double_buffered": 17825792,
+    "vmem_limit": 33554432,
+    "steps": 288,
+    "macs_per_step": 872415232
+   }
+  ],
+  "compile_s": 15.0,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 1907949568,
+   "output_size_in_bytes": 188743680,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 9383424
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 17326080,
+   "async_prefetch": 0,
+   "n_instructions": 6,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n512_A5",
+  "gen": "v5e",
+  "params": {
+   "n": 512,
+   "A_aut": 5
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 502511173632,
+    "mxu_int8@pad": 502511173632
+   },
+   "vpu_elems": {
+    "32": 54018441216
+   },
+   "vpu_by_op": {
+    "add:i32": 12853444608,
+    "and:i32": 8719958016,
+    "shift_right_arithmetic:i32": 8229224448,
+    "subtract:i32": 5605687296,
+    "convert:i32": 4039114752,
+    "select:i32": 4020240384,
+    "multiply:f32": 2944401408,
+    "add:f32": 1962934272,
+    "multiply:i32": 1962934272,
+    "compare:i32": 1075838976,
+    "shift_left:i32": 1056964608,
+    "or:i32": 566231040
+   },
+   "move_elems": 56407097384,
+   "hbm_in": 3814260736,
+   "hbm_out": 377487360,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.008792064,
+   "unit": "vpu",
+   "per_unit_s": {
+    "mxu": 0.0025508181402639596,
+    "vpu": 0.008792064,
+    "hbm": 0.005111887921951219
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0025508181402639596
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     576
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[576, 16, 4, 4, 256]",
+      "block": [
+       1,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int8[576, 5, 2, 2, 256, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       256,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int32[576, 5, 2, 2, 4, 64, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       4,
+       64,
+       256
+      ],
+      "bytes": 5242880
+     },
+     {
+      "array": "int8[5, 256, 256]",
+      "block": [
+       5,
+       256,
+       256
+      ],
+      "bytes": 327680
+     },
+     {
+      "array": "int32[5, 4, 64, 256]",
+      "block": [
+       5,
+       4,
+       64,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[576, 5, 2, 16, 4, 4, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 655360
+     }
+    ],
+    "vmem_bytes_double_buffered": 17825792,
+    "vmem_limit": 33554432,
+    "steps": 576,
+    "macs_per_step": 872415232
+   }
+  ],
+  "compile_s": 15.1,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 3814260736,
+   "output_size_in_bytes": 377487360,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 9383424
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 17326080,
+   "async_prefetch": 0,
+   "n_instructions": 6,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "sumcheck_fp61_ext5",
+  "cfg": "H2p20",
+  "gen": "v5e",
+  "params": {
+   "H": 1048576
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 375809638400,
+    "mxu_int8@pad": 375809638400
+   },
+   "vpu_elems": {
+    "32": 9251586048
+   },
+   "vpu_by_op": {
+    "add:i32": 2446327808,
+    "subtract:i32": 1342177280,
+    "and:i32": 1279262720,
+    "shift_right_arithmetic:i32": 1258291200,
+    "convert:i8": 922746880,
+    "select:i32": 681574400,
+    "convert:i32": 503316480,
+    "multiply:i32": 251658240,
+    "reduce:i32": 251658240,
+    "multiply:f32": 104857600,
+    "compare:i32": 83886080,
+    "add:f32": 62914560
+   },
+   "move_elems": 13820786688,
+   "hbm_in": 338493440,
+   "hbm_out": 174880768,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.0019076631390862943,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 0.0019076631390862943,
+    "vpu": 0.001505792,
+    "hbm": 0.0006260661073170732
+   },
+   "vpu_peak": 6144000000000.0,
+   "vpu_src": "INFERRED-unverified",
+   "mxu_ideal_unpadded_s": 0.0019076631390862943
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     128
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[8, 5, 2, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       2,
+       32,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[8, 5, 2, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       2,
+       32,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[1280, 1280]",
+      "block": [
+       1280,
+       1280
+      ],
+      "bytes": 1638400
+     },
+     {
+      "array": "int32[8, 160, 256]",
+      "block": [
+       8,
+       160,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[8, 5, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       32,
+       256
+      ],
+      "bytes": 655360
+     },
+     {
+      "array": "int8[8, 5, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       32,
+       256
+      ],
+      "bytes": 655360
+     },
+     {
+      "array": "int32[3, 9, 256, 256]",
+      "block": [
+       3,
+       9,
+       256,
+       256
+      ],
+      "bytes": 7077888
+     },
+     {
+      "array": "int32[3, 9, 256, 256]",
+      "block": [
+       3,
+       9,
+       256,
+       256
+      ],
+      "bytes": 7077888
+     },
+     {
+      "array": "int32[3, 2, 8, 256]",
+      "block": [
+       3,
+       2,
+       8,
+       256
+      ],
+      "bytes": 49152
+     }
+    ],
+    "vmem_bytes_double_buffered": 42172416,
+    "vmem_limit": 100663296,
+    "steps": 128,
+    "macs_per_step": 2936012800
+   }
+  ],
+  "compile_s": 3.3,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 338493440,
+   "output_size_in_bytes": 181977600,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 3776000
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 29917184,
+   "async_prefetch": 0,
+   "n_instructions": 5,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "gateup_T256",
+  "gen": "v6e",
+  "params": {
+   "T": 256,
+   "K": 2880,
+   "N": 5760
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 4246732800,
+    "mxu_int8@pad": 4341104640
+   },
+   "vpu_elems": {},
+   "vpu_by_op": {},
+   "move_elems": 0,
+   "hbm_in": 17326080,
+   "hbm_out": 5898240,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 1.45152e-05,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 4.718592e-06,
+    "hbm": 1.45152e-05
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 4.6160139130434785e-06
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     1,
+     45,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[2880, 5760]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       128
+      ],
+      "bytes": 131072
+     }
+    ],
+    "vmem_bytes_double_buffered": 2605056,
+    "vmem_limit": 16777216,
+    "steps": 45,
+    "macs_per_step": 94371840
+   },
+   {
+    "name": "None",
+    "grid": [
+     1,
+     1,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[256, 128]",
+      "block": [
+       256,
+       128
+      ],
+      "bytes": 131072
+     }
+    ],
+    "vmem_bytes_double_buffered": 2605056,
+    "vmem_limit": 16777216,
+    "steps": 1,
+    "macs_per_step": 94371840
+   }
+  ],
+  "compile_s": 0.1,
+  "cost_analysis": {
+   "flops": 65536.0,
+   "bytes accessed": 13680640.0,
+   "optimal_seconds": 8.35203900351189e-06
+  },
+  "memory": {
+   "argument_size_in_bytes": 17694720,
+   "output_size_in_bytes": 5898240,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1282560
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 737280,
+    "custom-call": 2,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 5898240
+   },
+   "est_cycles_entry": 10248,
+   "scoped_vmem_max": 999424,
+   "async_prefetch": 0,
+   "n_instructions": 18,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 2468,
+     "calls": "fused_computation.1"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 737280,
+     "line": "%copy.x_ref = s8[256,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"32\",\"23\"],\"input_w"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(8,128)}"
+     ],
+     "bytes": 5898240,
+     "line": "%copy.4 = s32[256,5760]{1,0:T(8,128)} copy(%f.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operands"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "gateup_T2048",
+  "gen": "v6e",
+  "params": {
+   "T": 2048,
+   "K": 2880,
+   "N": 5760
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 33973862400,
+    "mxu_int8@pad": 34728837120
+   },
+   "vpu_elems": {},
+   "vpu_by_op": {},
+   "move_elems": 0,
+   "hbm_in": 22487040,
+   "hbm_out": 47185920,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 4.35456e-05,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 3.7748736e-05,
+    "hbm": 4.35456e-05
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 3.692811130434783e-05
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     45,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 5760]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 5760]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 180,
+    "macs_per_step": 188743680
+   },
+   {
+    "name": "None",
+    "grid": [
+     4,
+     1,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 128]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 4,
+    "macs_per_step": 188743680
+   }
+  ],
+  "compile_s": 0.1,
+  "cost_analysis": {
+   "flops": 524288.0,
+   "bytes accessed": 109445120.0,
+   "optimal_seconds": 6.681631202809513e-05
+  },
+  "memory": {
+   "argument_size_in_bytes": 22855680,
+   "output_size_in_bytes": 47185920,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1387520
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 5898240,
+    "custom-call": 2,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 47185920
+   },
+   "est_cycles_entry": 53538,
+   "scoped_vmem_max": 2097152,
+   "async_prefetch": 0,
+   "n_instructions": 18,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 4932,
+     "calls": "fused_computation.1"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 5898240,
+     "line": "%copy.x_ref = s8[2048,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"128\",\"8\"],\"input_"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(8,128)}"
+     ],
+     "bytes": 47185920,
+     "line": "%copy.4 = s32[2048,5760]{1,0:T(8,128)} copy(%f.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operand"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "down_T2048",
+  "gen": "v6e",
+  "params": {
+   "T": 2048,
+   "K": 2880,
+   "N": 2944
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 17364418560,
+    "mxu_int8@pad": 17750294528
+   },
+   "vpu_elems": {},
+   "vpu_by_op": {},
+   "move_elems": 0,
+   "hbm_in": 14376960,
+   "hbm_out": 24117248,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 2.405888e-05,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 1.92937984e-05,
+    "hbm": 2.405888e-05
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 1.8874368e-05
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     23,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 2944]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 2944]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 92,
+    "macs_per_step": 188743680
+   },
+   {
+    "name": "None",
+    "grid": [
+     4,
+     1,
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[2048, 2880]",
+      "block": [
+       512,
+       2880
+      ],
+      "bytes": 1474560
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[2048, 128]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 4472832,
+    "vmem_limit": 16777216,
+    "steps": 4,
+    "macs_per_step": 188743680
+   }
+  ],
+  "compile_s": 0.1,
+  "cost_analysis": {
+   "flops": 524288.0,
+   "bytes accessed": 97226784.0,
+   "optimal_seconds": 5.9357014833949506e-05
+  },
+  "memory": {
+   "argument_size_in_bytes": 14745600,
+   "output_size_in_bytes": 24117248,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1391104
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 5898240,
+    "custom-call": 2,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 24117248
+   },
+   "est_cycles_entry": 53538,
+   "scoped_vmem_max": 2097152,
+   "async_prefetch": 1,
+   "n_instructions": 20,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 4932,
+     "calls": "fused_computation.1"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 5898240,
+     "line": "%copy.x_ref = s8[2048,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"128\",\"8\"],\"input_"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.2"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.2",
+     "layouts": [
+      "{1,0:T(8,128)}"
+     ],
+     "bytes": 24117248,
+     "line": "%copy.4 = s32[2048,2944]{1,0:T(8,128)} copy(%f.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operand"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "mxfp4_w4a8",
+  "cfg": "gateup_T256_packed",
+  "gen": "v6e",
+  "params": {
+   "T": 256,
+   "K": 2880,
+   "N": 5760,
+   "packed": true
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 4246732800,
+    "mxu_int8@pad": 4341104640
+   },
+   "vpu_elems": {
+    "32": 19445761
+   },
+   "vpu_by_op": {
+    "convert:ui8": 16220160,
+    "add:i32": 1474561,
+    "convert:i8": 875520,
+    "reduce:i32": 875520
+   },
+   "move_elems": 34283520,
+   "hbm_in": 10091520,
+   "hbm_out": 5898240,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 9.9936e-06,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 4.718592e-06,
+    "hbm": 9.9936e-06
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 4.6160139130434785e-06,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     11
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "uint8[2880, 2816]",
+      "block": [
+       2880,
+       256
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[90, 2816, 2]",
+      "block": [
+       90,
+       256,
+       2
+      ],
+      "bytes": 46080
+     },
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       512
+      ],
+      "bytes": 524288
+     }
+    ],
+    "vmem_bytes_double_buffered": 4089856,
+    "vmem_limit": 67108864,
+    "steps": 11,
+    "macs_per_step": 377487360
+   },
+   {
+    "name": "None",
+    "grid": [
+     1
+    ],
+    "issues": [
+     "R2 in-kernel dot K=2880 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       5760
+      ],
+      "bytes": 5898240
+     },
+     {
+      "array": "int8[256, 2880]",
+      "block": [
+       256,
+       2880
+      ],
+      "bytes": 737280
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int8[2880, 128]",
+      "block": [
+       2880,
+       128
+      ],
+      "bytes": 368640
+     },
+     {
+      "array": "int32[256, 5760]",
+      "block": [
+       256,
+       128
+      ],
+      "bytes": 131072
+     }
+    ],
+    "vmem_bytes_double_buffered": 15007744,
+    "vmem_limit": 16777216,
+    "steps": 1,
+    "macs_per_step": 188743680
+   }
+  ],
+  "compile_s": 2.2,
+  "cost_analysis": {
+   "flops": -1.0,
+   "bytes accessed": 61759616.0,
+   "optimal_seconds": -0.999962329864502
+  },
+  "memory": {
+   "argument_size_in_bytes": 10125312,
+   "output_size_in_bytes": 5898240,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 2214912
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 2,
+    "copy @ prefetch HBM->VMEM bytes": 1244160,
+    "custom-call": 3
+   },
+   "est_cycles_entry": 142360,
+   "scoped_vmem_max": 14692352,
+   "async_prefetch": 2,
+   "n_instructions": 20,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{1,0:T(32,128)(4,1)S(1)}"
+     ],
+     "bytes": 737280,
+     "line": "%copy.1.x_ref = s8[256,2880]{1,0:T(32,128)(4,1)S(1)} copy(%x_ref.1), sharding={mesh[], [{}, {}]}, metadata={op_name=\"x\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"32\",\"23\"],\"input"
+    },
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{2,1,0:T(8,128)(4,1)S(1)}"
+     ],
+     "bytes": 506880,
+     "line": "%copy.2.s_ref = s8[90,2816,2]{2,1,0:T(8,128)(4,1)S(1)} copy(%s_ref), sharding={mesh[], [{}, {}, {}]}, metadata={op_name=\"sh\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"8\",\"80\",\"1\""
+    },
+    {
+     "kind": "custom-call",
+     "target": "ConcatBitcast",
+     "where": "main.1"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "rns_ntt61",
+  "cfg": "N8192_B1024",
+  "gen": "v6e",
+  "params": {
+   "B": 1024,
+   "N": 8192,
+   "N1": 64
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 103079215104,
+    "mxu_int8@pad": 103079215104
+   },
+   "vpu_elems": {
+    "32": 3288334464
+   },
+   "vpu_by_op": {
+    "add:i32": 838860816,
+    "and:i32": 553648128,
+    "shift_right_arithmetic:i32": 536870912,
+    "select:i32": 402653200,
+    "subtract:i32": 268435456,
+    "convert:i32": 201326608,
+    "xor:ui8": 134217728,
+    "multiply:i32": 134217728,
+    "multiply:f32": 83886080,
+    "add:f32": 50331648,
+    "compare:i32": 33554480,
+    "floor:f32": 16777216
+   },
+   "move_elems": 3036742176,
+   "hbm_in": 134744064,
+   "hbm_out": 67108864,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00012615808,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 0.00011204262511304348,
+    "hbm": 0.00012615808
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 0.00011204262511304348,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     128
+    ],
+    "issues": [
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[8, 64, 512]",
+      "block": [
+       8,
+       64,
+       512
+      ],
+      "bytes": 262144
+     },
+     {
+      "array": "int8[8, 1024, 64, 128]",
+      "block": [
+       8,
+       8,
+       64,
+       128
+      ],
+      "bytes": 524288
+     },
+     {
+      "array": "int32[8, 64, 1]",
+      "block": [
+       8,
+       64,
+       1
+      ],
+      "bytes": 2048
+     },
+     {
+      "array": "int8[8, 1024, 64, 128]",
+      "block": [
+       8,
+       8,
+       64,
+       128
+      ],
+      "bytes": 524288
+     }
+    ],
+    "vmem_bytes_double_buffered": 2625536,
+    "vmem_limit": 16777216,
+    "steps": 128,
+    "macs_per_step": 268435456
+   },
+   {
+    "name": "None",
+    "grid": [
+     8,
+     4
+    ],
+    "issues": [
+     "R1 block (8, 256, 8, 128): int8 packs 32 rows per tile; 8 pads",
+     "R2 in-kernel dot K=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int8[8, 1024, 64, 128]",
+      "block": [
+       8,
+       256,
+       8,
+       128
+      ],
+      "bytes": 2097152
+     },
+     {
+      "array": "int8[64, 8, 128, 1024]",
+      "block": [
+       8,
+       8,
+       128,
+       1024
+      ],
+      "bytes": 8388608
+     },
+     {
+      "array": "int32[64, 8, 128]",
+      "block": [
+       8,
+       8,
+       128
+      ],
+      "bytes": 32768
+     },
+     {
+      "array": "int8[64, 8, 1024, 128]",
+      "block": [
+       8,
+       8,
+       256,
+       128
+      ],
+      "bytes": 2097152
+     }
+    ],
+    "vmem_bytes_double_buffered": 25231360,
+    "vmem_limit": 100663296,
+    "steps": 32,
+    "macs_per_step": 2147483648
+   }
+  ],
+  "compile_s": 6.9,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": 1318944.0,
+   "optimal_seconds": 8.052161888372211e-07
+  },
+  "memory": {
+   "argument_size_in_bytes": 134746112,
+   "output_size_in_bytes": 67108864,
+   "temp_size_in_bytes": 67125248,
+   "generated_code_size_in_bytes": 3534336
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 2048,
+    "custom-call": 2
+   },
+   "est_cycles_entry": 2235,
+   "scoped_vmem_max": 26963968,
+   "async_prefetch": 1,
+   "n_instructions": 10,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{2,1,0:T(8,128)S(1)}"
+     ],
+     "bytes": 2048,
+     "line": "%copy.c_ref = s32[8,64,1]{2,1,0:T(8,128)S(1)} copy(%c_ref), backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"8\",\"8\",\"1\"],\"input_window_bounds\":[\"8\",\"1\",\"1\"],\"estimated_cycles\":\"2235\",\"ite"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "sumcheck_bb4_round",
+  "cfg": "H2p22",
+  "gen": "v6e",
+  "params": {
+   "H": 4194304
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 60129542144,
+    "mxu_int8@pad": 60129542144
+   },
+   "vpu_elems": {
+    "32": 11207180288
+   },
+   "vpu_by_op": {
+    "add:i32": 1744830464,
+    "and:i32": 1140850688,
+    "shift_right_arithmetic:i32": 1073741824,
+    "shift_right_logical:ui32": 671088640,
+    "and:ui32": 671088640,
+    "convert:ui32": 671088640,
+    "xor:ui8": 671088640,
+    "subtract:i32": 536870912,
+    "select:i32": 536870912,
+    "convert:i8": 402653184,
+    "reduce:i32": 402653184,
+    "convert:i32": 335544320
+   },
+   "move_elems": 14126821440,
+   "hbm_in": 536887360,
+   "hbm_out": 269234176,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00050382596,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 6.53581979826087e-05,
+    "hbm": 0.00050382596
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 6.53581979826087e-05,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     512
+    ],
+    "issues": [
+     "R2 in-kernel dot K=128 not a multiple of MXU edge 256",
+     "R2 in-kernel dot M=128 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "uint32[4, 2, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 524288
+     },
+     {
+      "array": "uint32[4, 2, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 524288
+     },
+     {
+      "array": "int8[128, 128]",
+      "block": [
+       128,
+       128
+      ],
+      "bytes": 16384
+     },
+     {
+      "array": "int32[4, 32, 1]",
+      "block": [
+       4,
+       32,
+       1
+      ],
+      "bytes": 512
+     },
+     {
+      "array": "uint32[4, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 262144
+     },
+     {
+      "array": "uint32[4, 2, 4096, 1024]",
+      "block": [
+       4,
+       2,
+       8,
+       1024
+      ],
+      "bytes": 262144
+     },
+     {
+      "array": "int32[3, 128, 128]",
+      "block": [
+       3,
+       128,
+       128
+      ],
+      "bytes": 196608
+     },
+     {
+      "array": "int32[3, 128, 128]",
+      "block": [
+       3,
+       128,
+       128
+      ],
+      "bytes": 196608
+     },
+     {
+      "array": "int32[3, 2, 128, 1]",
+      "block": [
+       3,
+       2,
+       128,
+       1
+      ],
+      "bytes": 3072
+     }
+    ],
+    "vmem_bytes_double_buffered": 3972096,
+    "vmem_limit": 100663296,
+    "steps": 512,
+    "macs_per_step": 117440512
+   }
+  ],
+  "compile_s": 0.4,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": 463904.0,
+   "optimal_seconds": 2.8335040269666933e-07
+  },
+  "memory": {
+   "argument_size_in_bytes": 536889344,
+   "output_size_in_bytes": 268831776,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1463808
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 512,
+    "custom-call": 1,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 3072
+   },
+   "est_cycles_entry": 4443,
+   "scoped_vmem_max": 4395008,
+   "async_prefetch": 0,
+   "n_instructions": 13,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.1",
+     "layouts": [
+      "{2,1,0:T(8,128)S(1)}"
+     ],
+     "bytes": 512,
+     "line": "%copy.c_ref = s32[4,32,1]{2,1,0:T(8,128)S(1)} copy(%c_ref), sharding={mesh[], [{}, {}, {}]}, metadata={op_name=\"C\"}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"4\",\"4\",\"1\"],\"input_wi"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.1",
+     "layouts": [
+      "{2,3,1,0:T(1,128)}"
+     ],
+     "bytes": 3072,
+     "line": "%copy.1 = s32[3,2,128,1]{2,3,1,0:T(1,128)} copy(%get-tuple-element.4), frontend_attributes={kernel_metadata={}}, metadata={op_name=\"jit(f)/pallas_call\" stack_frame_id=6}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bou"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "freivalds_bb",
+  "cfg": "gateup_T2048",
+  "gen": "v6e",
+  "params": {
+   "T": 2048,
+   "K": 2880,
+   "N": 5760,
+   "s": 2
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 557383680,
+    "mxu_int8@pad": 8934916096
+   },
+   "vpu_elems": {
+    "32": 167770626
+   },
+   "vpu_by_op": {
+    "shift_right_arithmetic:i32": 47580544,
+    "convert:i32": 47297536,
+    "and:i32": 35788928,
+    "subtract:i32": 35627394,
+    "add:i32": 719104,
+    "select:i32": 212480,
+    "multiply:f32": 110720,
+    "multiply:i32": 88576,
+    "shift_left:i32": 88576,
+    "compare:i32": 79616,
+    "add:f32": 66432,
+    "or:i32": 66432
+   },
+   "move_elems": 167384068,
+   "hbm_in": 69903368,
+   "hbm_out": 32768,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 4.3710085e-05,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 9.711865321739131e-06,
+    "hbm": 4.3710085e-05
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 6.058518260869566e-07,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     3
+    ],
+    "issues": [
+     "R2 in-kernel dot K=1920 not a multiple of MXU edge 256",
+     "R2 in-kernel dot N=128 not a multiple of MXU edge 256"
+    ],
+    "blocks": [
+     {
+      "array": "int32[2048, 5760]",
+      "block": [
+       512,
+       1920
+      ],
+      "bytes": 3932160
+     },
+     {
+      "array": "int8[4, 5760, 128]",
+      "block": [
+       4,
+       1920,
+       128
+      ],
+      "bytes": 983040
+     },
+     {
+      "array": "int32[2048, 128]",
+      "block": [
+       512,
+       128
+      ],
+      "bytes": 262144
+     }
+    ],
+    "vmem_bytes_double_buffered": 10354688,
+    "vmem_limit": 16777216,
+    "steps": 12,
+    "macs_per_step": 503316480
+   }
+  ],
+  "compile_s": 0.4,
+  "cost_analysis": {
+   "flops": 361282944.0,
+   "bytes accessed": 109049536.0,
+   "optimal_seconds": -0.9999334216117859
+  },
+  "memory": {
+   "argument_size_in_bytes": 72668672,
+   "output_size_in_bytes": 32800,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 1938944
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "copy @ in-MXU-fusion (VMEM, on the fly)": 2,
+    "copy @ in-MXU-fusion (VMEM, on the fly) bytes": 22487040,
+    "MXU underfill": 1,
+    "pad @ standalone fusion (HBM pass)": 4,
+    "pad @ standalone fusion (HBM pass) bytes": 92160,
+    "custom-call": 2,
+    "copy @ prefetch HBM->VMEM": 1,
+    "copy @ prefetch HBM->VMEM bytes": 65536,
+    "copy @ ENTRY (HBM pass)": 1,
+    "copy @ ENTRY (HBM pass) bytes": 8
+   },
+   "est_cycles_entry": 29419,
+   "scoped_vmem_max": 10334208,
+   "async_prefetch": 3,
+   "n_instructions": 489,
+   "entry_fusions": [
+    {
+     "kind": "kLoop",
+     "est_cycles": 2121,
+     "calls": "fused_computation.83"
+    },
+    {
+     "kind": "kOutput",
+     "est_cycles": 10880,
+     "calls": "fused_computation.84"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2819,
+     "calls": "fused_computation.8"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2465,
+     "calls": "fused_computation.10"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 2885,
+     "calls": "fused_computation.6"
+    },
+    {
+     "kind": "kOutput",
+     "est_cycles": 5120,
+     "calls": "fused_computation"
+    },
+    {
+     "kind": "kLoop",
+     "est_cycles": 3029,
+     "calls": "fused_computation.5"
+    }
+   ],
+   "findings_head": [
+    {
+     "kind": "copy",
+     "where": "in-MXU-fusion (VMEM, on the fly)",
+     "comp": "copy_fusion",
+     "layouts": [
+      "{1,0:T(8,128)(4,1)}"
+     ],
+     "bytes": 16588800,
+     "line": "ROOT %copy.5 = s8[2880,5760]{1,0:T(8,128)(4,1)} copy(%input)"
+    },
+    {
+     "kind": "MXU underfill",
+     "where": "fused_computation.84",
+     "detail": "minor dim 8 not a multiple of 256",
+     "line": "ROOT %convolution.3 = s32[2880,8]{0,1:T(8,128)S(1)} convolution(%fusion.44, %fusion.46), dim_labels=bf_io->bf, metadata={op_name=\"jit(f)/dot_general\" stack_frame_id=136}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.6",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.7 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_3.164, %constant.117), padding=0_0x0_3x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=88}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.6",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.6 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_2.250, %constant.117), padding=0_0x1_2x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=88}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.6",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.5 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_1.304, %constant.117), padding=0_0x2_1x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=88}"
+    },
+    {
+     "kind": "pad",
+     "where": "standalone fusion (HBM pass)",
+     "comp": "fused_computation.6",
+     "layouts": [
+      "{0,2,1:T(4,128)(4,1)}"
+     ],
+     "bytes": 23040,
+     "line": "%pad.4 = s8[2880,4,2]{0,2,1:T(4,128)(4,1)} pad(%param_0.13, %constant.117), padding=0_0x3_0x0_0, metadata={op_name=\"jit(f)/stack\" stack_frame_id=88}"
+    },
+    {
+     "kind": "copy",
+     "where": "in-MXU-fusion (VMEM, on the fly)",
+     "comp": "copy_fusion.1",
+     "layouts": [
+      "{0,1:T(8,128)(4,1)}"
+     ],
+     "bytes": 5898240,
+     "line": "ROOT %copy.6 = s8[2048,2880]{0,1:T(8,128)(4,1)} copy(%input.1)"
+    },
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.3"
+    },
+    {
+     "kind": "copy",
+     "where": "prefetch HBM->VMEM",
+     "comp": "main.3",
+     "layouts": [
+      "{0,1:T(8,128)S(1)}"
+     ],
+     "bytes": 65536,
+     "line": "%copy.4 = s32[2048,8]{0,1:T(8,128)S(1)} copy(%bitcast.137), metadata={op_name=\"jit(f)/slice\" stack_frame_id=139}, backend_config={\"flag_configs\":[],\"window_config\":{\"kernel_window_bounds\":[],\"output_window_bounds\":[\"1\",\"16\"],\"input_window_b"
+    },
+    {
+     "kind": "copy",
+     "where": "ENTRY (HBM pass)",
+     "comp": "main.3",
+     "layouts": [
+      "{0:T(128)S(4)}"
+     ],
+     "bytes": 8,
+     "line": "%copy.7 = s32[2]{0:T(128)S(4)} copy(%copy-done.2), backend_config={\"flag_configs\":[],\"scoped_memory_configs\":[],\"used_scoped_memory_configs\":[{\"memory_space\":\"1\",\"offset\":\"0\",\"size\":\"0\"}],\"retry_config\":{\"retry_count\":\"0\"},\"aliasing_operand"
+    },
+    {
+     "kind": "custom-call",
+     "target": "ConcatBitcast",
+     "where": "main.3"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n256_K512",
+  "gen": "v6e",
+  "params": {
+   "n": 256,
+   "K": 512
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 40013660160,
+    "mxu_int8@pad": 41070624768
+   },
+   "vpu_elems": {
+    "32": 4959830016
+   },
+   "vpu_by_op": {
+    "add:i32": 1613758464,
+    "shift_right_arithmetic:i32": 764411904,
+    "and:i32": 759693312,
+    "subtract:i32": 386924544,
+    "select:i32": 311427072,
+    "convert:i32": 240648192,
+    "multiply:f32": 235929600,
+    "add:f32": 169869312,
+    "multiply:i32": 169869312,
+    "compare:i32": 75497472,
+    "shift_left:i32": 61931520,
+    "convert:i8": 37748736
+   },
+   "move_elems": 3649388760,
+   "hbm_in": 37754208,
+   "hbm_out": 18874368,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 4.464198344347826e-05,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 4.464198344347826e-05,
+    "hbm": 3.539286e-05
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 4.349310886956522e-05,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     2,
+     2,
+     2
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[4, 18, 512, 512]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[4, 18, 512, 512]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[256, 256]",
+      "block": [
+       256,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int32[4, 32, 256]",
+      "block": [
+       4,
+       32,
+       256
+      ],
+      "bytes": 131072
+     },
+     {
+      "array": "int8[4, 18, 512, 512]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     }
+    ],
+    "vmem_bytes_double_buffered": 33423360,
+    "vmem_limit": 67108864,
+    "steps": 8,
+    "macs_per_step": 9126805504
+   }
+  ],
+  "compile_s": 20.1,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 37945344,
+   "output_size_in_bytes": 18874368,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 14812160
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 54280192,
+   "async_prefetch": 0,
+   "n_instructions": 5,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_gl_gemm30",
+  "cfg": "n512_K1024",
+  "gen": "v6e",
+  "params": {
+   "n": 512,
+   "K": 1024
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 314673463296,
+    "mxu_int8@pad": 318901321728
+   },
+   "vpu_elems": {
+    "32": 37052743680
+   },
+   "vpu_by_op": {
+    "add:i32": 12419334144,
+    "shift_right_arithmetic:i32": 5737807872,
+    "and:i32": 5681184768,
+    "subtract:i32": 2793406464,
+    "select:i32": 2340421632,
+    "multiply:f32": 1774190592,
+    "convert:i32": 1679818752,
+    "add:f32": 1283457024,
+    "multiply:i32": 1283457024,
+    "compare:i32": 566231040,
+    "shift_left:i32": 474218496,
+    "floor:f32": 245366784
+   },
+   "move_elems": 25657934040,
+   "hbm_in": 151000416,
+   "hbm_out": 75497472,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.0003466318714434783,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 0.0003466318714434783,
+    "hbm": 0.00014156118
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 0.0003420363731478261,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     4,
+     4,
+     4
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[4, 18, 1024, 1024]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[4, 18, 1024, 1024]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     },
+     {
+      "array": "int8[256, 256]",
+      "block": [
+       256,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int32[4, 32, 256]",
+      "block": [
+       4,
+       32,
+       256
+      ],
+      "bytes": 131072
+     },
+     {
+      "array": "int8[4, 18, 1024, 1024]",
+      "block": [
+       4,
+       18,
+       256,
+       256
+      ],
+      "bytes": 4718592
+     }
+    ],
+    "vmem_bytes_double_buffered": 33423360,
+    "vmem_limit": 67108864,
+    "steps": 64,
+    "macs_per_step": 9126805504
+   }
+  ],
+  "compile_s": 19.2,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 151191552,
+   "output_size_in_bytes": 75497472,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 14812160
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 54280192,
+   "async_prefetch": 0,
+   "n_instructions": 5,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n256_A5",
+  "gen": "v6e",
+  "params": {
+   "n": 256,
+   "A_aut": 5
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 251255586816,
+    "mxu_int8@pad": 251255586816
+   },
+   "vpu_elems": {
+    "32": 27009220608
+   },
+   "vpu_by_op": {
+    "add:i32": 6426722304,
+    "and:i32": 4359979008,
+    "shift_right_arithmetic:i32": 4114612224,
+    "subtract:i32": 2802843648,
+    "convert:i32": 2019557376,
+    "select:i32": 2010120192,
+    "multiply:f32": 1472200704,
+    "add:f32": 981467136,
+    "multiply:i32": 981467136,
+    "compare:i32": 537919488,
+    "shift_left:i32": 528482304,
+    "or:i32": 283115520
+   },
+   "move_elems": 28208791592,
+   "hbm_in": 1907949568,
+   "hbm_out": 188743680,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00131043328,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 0.00027310389871304346,
+    "hbm": 0.00131043328
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 0.00027310389871304346,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     288
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[288, 16, 4, 4, 256]",
+      "block": [
+       1,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int8[288, 5, 2, 2, 256, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       256,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int32[288, 5, 2, 2, 4, 64, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       4,
+       64,
+       256
+      ],
+      "bytes": 5242880
+     },
+     {
+      "array": "int8[5, 256, 256]",
+      "block": [
+       5,
+       256,
+       256
+      ],
+      "bytes": 327680
+     },
+     {
+      "array": "int32[5, 4, 64, 256]",
+      "block": [
+       5,
+       4,
+       64,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[288, 5, 2, 16, 4, 4, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 655360
+     }
+    ],
+    "vmem_bytes_double_buffered": 17825792,
+    "vmem_limit": 33554432,
+    "steps": 288,
+    "macs_per_step": 872415232
+   }
+  ],
+  "compile_s": 19.3,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 1907949568,
+   "output_size_in_bytes": 188743680,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 9894400
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 18190336,
+   "async_prefetch": 0,
+   "n_instructions": 6,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "c127_hoisted_ks30",
+  "cfg": "n512_A5",
+  "gen": "v6e",
+  "params": {
+   "n": 512,
+   "A_aut": 5
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 502511173632,
+    "mxu_int8@pad": 502511173632
+   },
+   "vpu_elems": {
+    "32": 54018441216
+   },
+   "vpu_by_op": {
+    "add:i32": 12853444608,
+    "and:i32": 8719958016,
+    "shift_right_arithmetic:i32": 8229224448,
+    "subtract:i32": 5605687296,
+    "convert:i32": 4039114752,
+    "select:i32": 4020240384,
+    "multiply:f32": 2944401408,
+    "add:f32": 1962934272,
+    "multiply:i32": 1962934272,
+    "compare:i32": 1075838976,
+    "shift_left:i32": 1056964608,
+    "or:i32": 566231040
+   },
+   "move_elems": 56407097384,
+   "hbm_in": 3814260736,
+   "hbm_out": 377487360,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00261984256,
+   "unit": "hbm",
+   "per_unit_s": {
+    "mxu": 0.0005462077974260869,
+    "hbm": 0.00261984256
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 0.0005462077974260869,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     576
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[576, 16, 4, 4, 256]",
+      "block": [
+       1,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 65536
+     },
+     {
+      "array": "int8[576, 5, 2, 2, 256, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       256,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int32[576, 5, 2, 2, 4, 64, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       2,
+       4,
+       64,
+       256
+      ],
+      "bytes": 5242880
+     },
+     {
+      "array": "int8[5, 256, 256]",
+      "block": [
+       5,
+       256,
+       256
+      ],
+      "bytes": 327680
+     },
+     {
+      "array": "int32[5, 4, 64, 256]",
+      "block": [
+       5,
+       4,
+       64,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[576, 5, 2, 16, 4, 4, 256]",
+      "block": [
+       1,
+       5,
+       2,
+       16,
+       4,
+       4,
+       256
+      ],
+      "bytes": 655360
+     }
+    ],
+    "vmem_bytes_double_buffered": 17825792,
+    "vmem_limit": 33554432,
+    "steps": 576,
+    "macs_per_step": 872415232
+   }
+  ],
+  "compile_s": 19.3,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 3814260736,
+   "output_size_in_bytes": 377487360,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 9894400
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 18190336,
+   "async_prefetch": 0,
+   "n_instructions": 6,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ },
+ {
+  "kernel": "sumcheck_fp61_ext5",
+  "cfg": "H2p20",
+  "gen": "v6e",
+  "params": {
+   "H": 1048576
+  },
+  "counts": {
+   "mxu_macs": {
+    "mxu_int8": 375809638400,
+    "mxu_int8@pad": 375809638400
+   },
+   "vpu_elems": {
+    "32": 9251586048
+   },
+   "vpu_by_op": {
+    "add:i32": 2446327808,
+    "subtract:i32": 1342177280,
+    "and:i32": 1279262720,
+    "shift_right_arithmetic:i32": 1258291200,
+    "convert:i8": 922746880,
+    "select:i32": 681574400,
+    "convert:i32": 503316480,
+    "multiply:i32": 251658240,
+    "reduce:i32": 251658240,
+    "multiply:f32": 104857600,
+    "compare:i32": 83886080,
+    "add:f32": 62914560
+   },
+   "move_elems": 13820786688,
+   "hbm_in": 338493440,
+   "hbm_out": 174880768,
+   "flags": []
+  },
+  "bound": {
+   "bound_s": 0.00040848873739130436,
+   "unit": "mxu",
+   "per_unit_s": {
+    "mxu": 0.00040848873739130436,
+    "hbm": 0.00032085888
+   },
+   "vpu_peak": null,
+   "vpu_src": "unknown (no v6e on Kaggle)",
+   "mxu_ideal_unpadded_s": 0.00040848873739130436,
+   "caveat": "VPU peak unknown for this generation: the bound omits VPU work and is a lower bound only"
+  },
+  "lint": [
+   {
+    "name": "None",
+    "grid": [
+     128
+    ],
+    "issues": [],
+    "blocks": [
+     {
+      "array": "int8[8, 5, 2, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       2,
+       32,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[8, 5, 2, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       2,
+       32,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[1280, 1280]",
+      "block": [
+       1280,
+       1280
+      ],
+      "bytes": 1638400
+     },
+     {
+      "array": "int32[8, 160, 256]",
+      "block": [
+       8,
+       160,
+       256
+      ],
+      "bytes": 1310720
+     },
+     {
+      "array": "int8[8, 5, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       32,
+       256
+      ],
+      "bytes": 655360
+     },
+     {
+      "array": "int8[8, 5, 2, 4096, 256]",
+      "block": [
+       8,
+       5,
+       2,
+       32,
+       256
+      ],
+      "bytes": 655360
+     },
+     {
+      "array": "int32[3, 9, 256, 256]",
+      "block": [
+       3,
+       9,
+       256,
+       256
+      ],
+      "bytes": 7077888
+     },
+     {
+      "array": "int32[3, 9, 256, 256]",
+      "block": [
+       3,
+       9,
+       256,
+       256
+      ],
+      "bytes": 7077888
+     },
+     {
+      "array": "int32[3, 2, 8, 256]",
+      "block": [
+       3,
+       2,
+       8,
+       256
+      ],
+      "bytes": 49152
+     }
+    ],
+    "vmem_bytes_double_buffered": 42172416,
+    "vmem_limit": 100663296,
+    "steps": 128,
+    "macs_per_step": 2936012800
+   }
+  ],
+  "compile_s": 3.1,
+  "cost_analysis": {
+   "flops": null,
+   "bytes accessed": null,
+   "optimal_seconds": null
+  },
+  "memory": {
+   "argument_size_in_bytes": 338493440,
+   "output_size_in_bytes": 181977120,
+   "temp_size_in_bytes": 0,
+   "generated_code_size_in_bytes": 2956288
+  },
+  "fits_hbm": true,
+  "inspect": {
+   "summary": {
+    "custom-call": 1
+   },
+   "est_cycles_entry": 0,
+   "scoped_vmem_max": 31399936,
+   "async_prefetch": 0,
+   "n_instructions": 5,
+   "entry_fusions": [],
+   "findings_head": [
+    {
+     "kind": "custom-call",
+     "target": "tpu_custom_call",
+     "where": "main.1"
+    }
+   ]
+  },
+  "compiler_est_s": null
+ }
+]

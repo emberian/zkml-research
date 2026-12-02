@@ -90,3 +90,28 @@ Every rule cites what it rests on: [READ] published, [CC] read off the real TPU 
   slower than reading a prefolded int8 weight from HBM (1 B per weight). The packed-nibble MXFP4 kernel
   measured 312 us against the prefolded 57 us, so prefolded int8 is the v5e format. Packed only pays on
   a part with a narrow-int VPU or MXU (MXFP4-native hardware).
+
+## Rules from 30-bit $C_{127}^{(7)}$ Matrix-FHE & `Fp61Ext5` quintic sumcheck [CC, `libtpu 0.0.53.2`]
+
+- **Choose 30-bit RNS primes ($p_j < 2^{30}$) instead of 31-bit primes whenever signed `int32` accumulates residues.**
+  With $p_j < 2^{30}$ ($p_j \equiv 1 \pmod{127 \cdot 2n}$), $x + y < 2 p_j < 2^{31}$ never overflows signed
+  `int32`, eliminating BabyBear's $x - (P - y)$ subtraction dance across `K`-tile accumulation and `ModDown`.
+- **Reduce wide (`~68`-bit) runtime $\times$ runtime diagonal sums in 16-bit stages so `float32` quotients stay $< 2^{17} \ll 2^{22}$.**
+  A single `float32` reciprocal estimate overflows its 23-bit mantissa once $|V| / p_j \ge 2^{22}$ (at $K = 256$,
+  $V / p_j \approx 2^{38}$). Carry-propagating the `7` equal-radix `int32` diagonals into bytes and folding top-down
+  in three 16-bit windows (`top -> mid -> bot`, each quotient $< 2^{17}$) keeps truncation error zero and `float32`
+  rounding error $< 0.05$ with zero 64-bit integers (`c127_gl_gemm30`).
+- **4-limb offset-128 `int8` beats 5-limb `u7` by $25 / 16 = 1.56\times$ on runtime $\times$ runtime MXU contractions.**
+  Offsetting unsigned bytes by $-128$ keeps `K = 4` limbs (`16` `s8 x s8 -> s32` dots per modular product vs `25` for
+  5-limb `u7`), paying only $O(1/K)$ row/column `int32` offset sums on the VPU.
+- **Place the key-shared ciphertext batch (`B = 256`) on the minor lane axis for hoisted key-switching.**
+  In `c127_hoisted_ks30`, merging `(16 ring_pts, 4 primes, 4 byte_limbs) = 256` onto the major axis while keeping
+  `B = 256` ciphertexts on the minor lane axis compiles `ModUp`, distinct-per-ring-point multi-automorphism
+  `KeyInnerProd`, and `ModDown` onto `[256, 256] @ [256, 256]` MXU matmuls in a single Pallas kernel, eliminating
+  `7.54 GiB` (`v5e`) / `3.66 GiB` (`v6e`) of XLA HBM temporary spills (`0 B` in Pallas).
+- **Align non-power-of-two quintic extensions (`5 x 8 = 40` byte limbs) via $\operatorname{lcm}(40, 256) = 1280$ (`G = 32`) and unreduced convolution degrees.**
+  Packing `G = 32` row groups (`32 x 40 = 1280 = 10 x 128 = 5 x 256`) fills both `v5e` (`128`) and `v6e` (`256`)
+  MXU edges at `100.0%` with zero `R2` underfill, while accumulating the round Gram product into the `9` unreduced
+  polynomial degrees $k = j + l \in \{0..8\}$ of shape `[256, 256]` (`sumcheck_fp61_ext5`, `0 B` HBM spills vs
+  `545`–`610 MiB` in plain XLA) and alignment-padding auxiliary accumulators to `(sublane, 256)` removes even the
+  `3 KiB` ENTRY relayout copy of `sumcheck_bb4_round`.

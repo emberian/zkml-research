@@ -80,3 +80,24 @@ dregg-forge was not tried: hbox suffices, and forge is shared with fn2's measure
   MXFP4 weights vs packed 0.53-byte weights decoded on the VPU. A kernel at 95% of a worse algorithm's
   bound is reported with the better algorithm's bound beside it.
 - v6e: VMEM 128 MiB per the compiler, same as v5e. The VPU rate is unknown, so v6e bounds are lower bounds.
+
+## 3. 30-bit Gentry-Lee / $C_{127}^{(7)}$ Matrix-FHE & 128-bit QROM Quintic Sumcheck (`jax 0.12.1`, `libtpu 0.0.53.2`) [CC]
+
+Three additional workload kernels in `tpuperf/kernels/` extend the deviceless `v5e:1x1` and `v6e:1x1` static suite (`results/static/static-20261202T014340Z.json`, `results/static/xla-vs-pallas-20261202T014340Z.json`), each verified bit-exact (`interpret=True`) against an arbitrary-precision Python integer reference:
+
+- `c127_gl_gemm30` (`c127_gl_gemm.py`): 30-bit Gentry-Lee / $C_{127}^{(7)}$ (`deg_W = 18`, $p < 2^{30}$, $p \equiv 1 \pmod{127 \cdot 2n}$) encrypted matrix-FHE contraction fusing the `BAT` $18 \times 18$ Hankel $W$-slot transform, $4 \times 4 = 16$ byte-limb diagonal-grouped `s8 x s8 -> s32` contractions (`7` equal-radix diagonals; `16` MXU dots vs `25` for 5-limb `u7`), and a 3-stage `int32`/`float32` VMEM modular reduction epilogue (`97.4%`–`98.7%` MXU utilization).
+- `c127_hoisted_ks30` (`c127_hoisted_ks.py`): 30-bit hoisted hybrid key-switching (`L = 4` data primes + `K_sp = 4` special primes, `B = 256` ciphertexts along the minor lane axis) compiling `ModUp` (`BConv`), multi-automorphism `KeyInnerProd`, and `ModDown` (`BConv` + $P_{\mathrm{sp}}^{-1} \bmod q_\ell$) onto `[256, 256]` `s8 x s8 -> s32` MXU matmuls in one Pallas kernel (`100.0%` MXU utilization).
+- `sumcheck_fp61_ext5` (`sumcheck_ext5.py`): degree-2 sumcheck round over $\mathrm{Fp61Ext5} = \mathrm{GF}(p_{61})[X]/(X^5 - X - 5)$ ($p_{61} = 2^{61} - 2^{54} + 1$, $|\mathrm{Fp61Ext5}| \approx 2^{304.94}$, $>128$-bit `[CDHZ25]` QROM without grinding), packing `G = 32` row groups (`4` tiles of `8`-group packing, `32 x 40 = 1280 = 10 x 128 = 5 x 256`) onto `[1280, 1280]` fold and `9` `[256, 256]` convolution-Gram `s8 x s8 -> s32` MXU matmuls (`100.0%` MXU utilization on both `v5e` and `v6e`).
+
+| Gen | Kernel | Config | Bound (`us`, unit) | Plain XLA Compiler Est (`us`, `%` of bound) | Plain XLA HBM Temp Spills | Fused Pallas HBM Temp Spills | Pallas Scoped VMEM | `pallas_lint` / HLO Copies |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `v5e` | `c127_gl_gemm30` | `n256_K512` | `807.3` (`vpu`) | `6,401.9` (`12.6%`) | `683.97 MiB` | **`0 B`** | `56.77 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v5e` | `c127_gl_gemm30` | `n512_K1024` | `6,030.7` (`vpu`) | `47,926.5` (`12.6%`) | `3,717.02 MiB` | **`0 B`** | `56.77 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v5e` | `c127_hoisted_ks30` | `n256_A5` | `4,396.0` (`vpu`) | `102,459.9` (`4.3%`) | `3,689.08 MiB` | **`0 B`** | `16.52 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v5e` | `c127_hoisted_ks30` | `n512_A5` | `8,792.1` (`vpu`) | `221,261.3` (`4.0%`) | `7,541.52 MiB` | **`0 B`** | `16.52 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v5e` | `sumcheck_fp61_ext5` | `H2p20` | `1,907.7` (`mxu`) | `38,742.6` (`4.9%`) | `545.02 MiB` | **`0 B`** | `28.53 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v6e` | `c127_gl_gemm30` | `n256_K512` | `44.6` (`mxu`) | `1,060.5` (`4.2%`) | `526.61 MiB` | **`0 B`** | `51.77 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v6e` | `c127_gl_gemm30` | `n512_K1024` | `346.6` (`mxu`) | `5,980.8` (`5.8%`) | `4,661.97 MiB` | **`0 B`** | `51.77 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v6e` | `c127_hoisted_ks30` | `n256_A5` | `1,310.4` (`hbm`) | `29,423.9` (`4.5%`) | `1,775.92 MiB` | **`0 B`** | `17.35 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v6e` | `c127_hoisted_ks30` | `n512_A5` | `2,619.8` (`hbm`) | `72,107.9` (`3.6%`) | `3,658.22 MiB` | **`0 B`** | `17.35 MiB` | `0` issues, `{'custom-call': 1}` |
+| `v6e` | `sumcheck_fp61_ext5` | `H2p20` | `408.5` (`mxu`) | `11,749.6` (`3.5%`) | `609.91 MiB` | **`0 B`** | `29.95 MiB` | `0` issues, `{'custom-call': 1}` |
