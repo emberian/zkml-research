@@ -1153,8 +1153,11 @@ fn test_trustless_ud100_nonnative_babybear_ext4_and_absent_sk_dfa_no_kmac_zero_h
     // Live wire-level C1 splice & H1 structural + live wire splice directly on `bundle.wire_bytes`!
     let words: Vec<u64> = bundle
         .wire_bytes
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(u64::from_le_bytes)
         .collect();
     let mut pos = 1usize; // skip wire_hdr
     let mut pass2_load_word_offsets: Vec<usize> = Vec::new();

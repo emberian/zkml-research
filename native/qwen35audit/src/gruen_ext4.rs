@@ -431,18 +431,43 @@ pub struct D1bLayerProof {
     pub q_hi: Ext4,
 }
 
-/// Complete `124`-bit `Ext4` Helper-Free `D1b` LogUp-GKR proof that all `2^m_wit` entries of `R_rem`
-/// lie in `[0, 2^m_tab)` (`m_wit = 18 -> 262,144`, `m_tab = 12 -> 4,096`), using `ProveKit v2` §3.2
-/// prefix subdomain lifting on the `2^m_tab` multiplicity commitment (`0` helper columns!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct D1bDualLayerProof {
+    pub rounds: Vec<CubicExt4RoundMsg>,
+    pub p0_lo: Ext4,
+    pub p0_hi: Ext4,
+    pub q0_lo: Ext4,
+    pub q0_hi: Ext4,
+    pub p1_lo: Ext4,
+    pub p1_hi: Ext4,
+    pub q1_lo: Ext4,
+    pub q1_hi: Ext4,
+}
+
+#[inline]
+fn squeeze_non_base_ext4_d1b(tr: &mut CShakeTranscript, label: &[u8]) -> Ext4 {
+    loop {
+        let c = tr.squeeze_ext4(label, true);
+        if c.0[1] != 0 || c.0[2] != 0 || c.0[3] != 0 {
+            return c;
+        }
+    }
+}
+
+/// Complete dual-pole (`~2^{-194}` LogUp collision bound) `Ext4` Helper-Free `D1b` LogUp-GKR proof
+/// that all `2^m_wit` entries of `R_rem` lie in `[0, 2^m_tab)`, using `ProveKit v2` §3.2 prefix
+/// subdomain lifting on the `2^m_tab` multiplicity commitment (`0` helper columns!) and checking
+/// BOTH `root_P0 == 0` and `root_P1 == 0` simultaneously over one shared GKR walk (`1` `z_leaf`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct D1bRangeExt4Proof {
     pub m_wit: usize,
     pub m_tab: usize,
     pub root_q: Ext4,
-    pub layers: Vec<D1bLayerProof>,
-    /// Terminal witness evaluation `R_rem_mle(z_leaf)` (verified against `R_rem`'s `SuccinctExt4Pcs`!).
+    pub root_q1: Ext4,
+    pub layers: Vec<D1bDualLayerProof>,
+    /// Terminal witness evaluation `R_rem_mle(z_leaf)` (verified against `R_rem`'s PCS!).
     pub rem_leaf_eval: Ext4,
-    /// Terminal multiplicity evaluation `mult_mle(z_leaf[..m_tab])` (verified against `mult`'s `4,096`-cell ZK PCS!).
+    /// Terminal multiplicity evaluation `mult_mle(z_leaf[..m_tab])` (verified against `mult`'s PCS!).
     pub mult_leaf_eval: Ext4,
 }
 
@@ -451,16 +476,21 @@ impl D1bRangeExt4Proof {
         out.push(self.m_wit as u8);
         out.push(self.m_tab as u8);
         out.extend_from_slice(&self.root_q.to_bytes());
+        out.extend_from_slice(&self.root_q1.to_bytes());
         out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         for lyr in &self.layers {
             out.extend_from_slice(&(lyr.rounds.len() as u32).to_le_bytes());
             for r in &lyr.rounds {
                 r.write_to(out);
             }
-            out.extend_from_slice(&lyr.p_lo.to_bytes());
-            out.extend_from_slice(&lyr.p_hi.to_bytes());
-            out.extend_from_slice(&lyr.q_lo.to_bytes());
-            out.extend_from_slice(&lyr.q_hi.to_bytes());
+            out.extend_from_slice(&lyr.p0_lo.to_bytes());
+            out.extend_from_slice(&lyr.p0_hi.to_bytes());
+            out.extend_from_slice(&lyr.q0_lo.to_bytes());
+            out.extend_from_slice(&lyr.q0_hi.to_bytes());
+            out.extend_from_slice(&lyr.p1_lo.to_bytes());
+            out.extend_from_slice(&lyr.p1_hi.to_bytes());
+            out.extend_from_slice(&lyr.q1_lo.to_bytes());
+            out.extend_from_slice(&lyr.q1_hi.to_bytes());
         }
         out.extend_from_slice(&self.rem_leaf_eval.to_bytes());
         out.extend_from_slice(&self.mult_leaf_eval.to_bytes());
@@ -473,6 +503,7 @@ impl D1bRangeExt4Proof {
             return Err("invalid D1bRangeExt4Proof dimensions".to_string());
         }
         let root_q = cur.read_ext4()?;
+        let root_q1 = cur.read_ext4()?;
         let num_layers = cur.read_u32()? as usize;
         if num_layers != m_wit + 1 {
             return Err("D1b layer count mismatch".to_string());
@@ -487,12 +518,16 @@ impl D1bRangeExt4Proof {
             for _ in 0..n_rds {
                 rounds.push(CubicExt4RoundMsg::read_from(cur)?);
             }
-            layers.push(D1bLayerProof {
+            layers.push(D1bDualLayerProof {
                 rounds,
-                p_lo: cur.read_ext4()?,
-                p_hi: cur.read_ext4()?,
-                q_lo: cur.read_ext4()?,
-                q_hi: cur.read_ext4()?,
+                p0_lo: cur.read_ext4()?,
+                p0_hi: cur.read_ext4()?,
+                q0_lo: cur.read_ext4()?,
+                q0_hi: cur.read_ext4()?,
+                p1_lo: cur.read_ext4()?,
+                p1_hi: cur.read_ext4()?,
+                q1_lo: cur.read_ext4()?,
+                q1_hi: cur.read_ext4()?,
             });
         }
         let rem_leaf_eval = cur.read_ext4()?;
@@ -501,6 +536,7 @@ impl D1bRangeExt4Proof {
             m_wit,
             m_tab,
             root_q,
+            root_q1,
             layers,
             rem_leaf_eval,
             mult_leaf_eval,
@@ -521,15 +557,385 @@ pub fn compute_d1b_multiplicities(rem_table: &[u32], m_tab: usize) -> Result<Vec
     Ok(mult)
 }
 
-/// Prove `forall k, rem_table[k] in [0, 2^m_tab)` via `124`-bit `Ext4` projective fraction-tree `D1b` LogUp-GKR!
-/// Returns `(proof, leaf_point_m_wit)`.
-///
-/// Tree leaf layout (`2^{m_wit + 1}` leaves; `x` in `[0, 2^{m_wit})`, `side` in `{0, 1}` at MSB `bit m_wit`
-/// so pair `(2*x, 2*x + 1)` combines at every tree layer):
-/// Wait: pairing `(x, 0)` at `2*x` and `(x, 1)` at `2*x + 1` or `side` at MSB `x + side * 2^{m_wit}`?
-/// With `side` at MSB (`index = x + (side << m_wit)`):
-/// At each tree reduction layer `d`, node `y` combines `2*y` and `2*y + 1` (LSB pair!).
-/// Thus the LAST tree reduction layer (`1` pair -> root) combines `side = 0` (witness sum) and `side = 1` (table sum)!
+struct DualD1bLabels<'a> {
+    root_q0: &'a [u8],
+    root_q1: &'a [u8],
+    eta1: &'a [u8],
+    eta2: &'a [u8],
+    eta3: &'a [u8],
+    c: [&'a [u8]; 4],
+    ch: &'a [u8],
+    pq0: [&'a [u8]; 4],
+    pq1: [&'a [u8]; 4],
+    rbit: &'a [u8],
+}
+
+fn build_single_fraction_tree(
+    p0: Vec<Ext4>,
+    q0: Vec<Ext4>,
+    m_wit: usize,
+) -> (Vec<Vec<Ext4>>, Vec<Vec<Ext4>>) {
+    let mut p_layers = Vec::with_capacity(m_wit + 2);
+    let mut q_layers = Vec::with_capacity(m_wit + 2);
+    p_layers.push(p0);
+    q_layers.push(q0);
+    for _lvl in 0..=m_wit {
+        let prev_p = p_layers.last().unwrap();
+        let prev_q = q_layers.last().unwrap();
+        let next_len = prev_p.len() / 2;
+        let (next_p, next_q): (Vec<Ext4>, Vec<Ext4>) = if next_len >= 1024 {
+            (0..next_len)
+                .into_par_iter()
+                .map(|i| {
+                    let (pl, pr) = (prev_p[2 * i], prev_p[2 * i + 1]);
+                    let (ql, qr) = (prev_q[2 * i], prev_q[2 * i + 1]);
+                    (pl.mul(qr).add(pr.mul(ql)), ql.mul(qr))
+                })
+                .unzip()
+        } else {
+            (0..next_len)
+                .map(|i| {
+                    let (pl, pr) = (prev_p[2 * i], prev_p[2 * i + 1]);
+                    let (ql, qr) = (prev_q[2 * i], prev_q[2 * i + 1]);
+                    (pl.mul(qr).add(pr.mul(ql)), ql.mul(qr))
+                })
+                .unzip()
+        };
+        p_layers.push(next_p);
+        q_layers.push(next_q);
+    }
+    (p_layers, q_layers)
+}
+
+fn prove_dual_fraction_trees_gkr(
+    p0_leaf: Vec<Ext4>,
+    q0_leaf: Vec<Ext4>,
+    p1_leaf: Vec<Ext4>,
+    q1_leaf: Vec<Ext4>,
+    m_wit: usize,
+    labels: &DualD1bLabels<'_>,
+    tr: &mut CShakeTranscript,
+) -> (Ext4, Ext4, Vec<D1bDualLayerProof>, Vec<Ext4>) {
+    let (p0_layers, q0_layers) = build_single_fraction_tree(p0_leaf, q0_leaf, m_wit);
+    let (p1_layers, q1_layers) = build_single_fraction_tree(p1_leaf, q1_leaf, m_wit);
+
+    let root_p0 = p0_layers.last().unwrap()[0];
+    let root_q0 = q0_layers.last().unwrap()[0];
+    let root_p1 = p1_layers.last().unwrap()[0];
+    let root_q1 = q1_layers.last().unwrap()[0];
+    debug_assert!(
+        root_p0.is_zero() && !root_q0.is_zero() && root_p1.is_zero() && !root_q1.is_zero()
+    );
+
+    tr.absorb_ext4(labels.root_q0, root_q0);
+    tr.absorb_ext4(labels.root_q1, root_q1);
+
+    let mut cur_pt: Vec<Ext4> = Vec::new();
+    let mut cur_p0 = Ext4::ZERO;
+    let mut cur_q0 = root_q0;
+    let mut cur_p1 = Ext4::ZERO;
+    let mut cur_q1 = root_q1;
+    let mut layer_proofs = Vec::with_capacity(m_wit + 1);
+    let two = Ext4::from_bb(2);
+
+    for step in 0..=m_wit {
+        let child_lvl = m_wit - step;
+        let cp0 = &p0_layers[child_lvl];
+        let cq0 = &q0_layers[child_lvl];
+        let cp1 = &p1_layers[child_lvl];
+        let cq1 = &q1_layers[child_lvl];
+
+        let eta1 = tr.squeeze_ext4(labels.eta1, true);
+        let eta2 = tr.squeeze_ext4(labels.eta2, true);
+        let eta3 = tr.squeeze_ext4(labels.eta3, true);
+        let _combined = cur_p0
+            .add(eta1.mul(cur_q0))
+            .add(eta2.mul(cur_p1))
+            .add(eta3.mul(cur_q1));
+
+        let half = 1usize << step;
+        let mut p0l = (0..half).map(|i| cp0[2 * i]).collect::<Vec<_>>();
+        let mut p0r = (0..half).map(|i| cp0[2 * i + 1]).collect::<Vec<_>>();
+        let mut q0l = (0..half).map(|i| cq0[2 * i]).collect::<Vec<_>>();
+        let mut q0r = (0..half).map(|i| cq0[2 * i + 1]).collect::<Vec<_>>();
+        let mut p1l = (0..half).map(|i| cp1[2 * i]).collect::<Vec<_>>();
+        let mut p1r = (0..half).map(|i| cp1[2 * i + 1]).collect::<Vec<_>>();
+        let mut q1l = (0..half).map(|i| cq1[2 * i]).collect::<Vec<_>>();
+        let mut q1r = (0..half).map(|i| cq1[2 * i + 1]).collect::<Vec<_>>();
+
+        let mut eq_cur = build_eq_table_lsb_ext4(&cur_pt);
+        let mut rounds = Vec::with_capacity(step);
+        let mut sum_chals = Vec::with_capacity(step);
+
+        for _r in 0..step {
+            let h2 = eq_cur.len() / 2;
+            let eval_idx = |idx: usize| -> [Ext4; 4] {
+                let (e0, e1) = (eq_cur[2 * idx], eq_cur[2 * idx + 1]);
+                let de = e1.sub(e0);
+                let e2 = e0.add(two.mul(de));
+
+                let eval_tree = |pl: &[Ext4],
+                                 pr: &[Ext4],
+                                 ql: &[Ext4],
+                                 qr: &[Ext4],
+                                 eq_eta_n: Ext4,
+                                 eq_eta_d: Ext4|
+                 -> [Ext4; 4] {
+                    let (pl0, pl1) = (pl[2 * idx], pl[2 * idx + 1]);
+                    let dpl = pl1.sub(pl0);
+                    let pl2 = pl0.add(two.mul(dpl));
+
+                    let (pr0, pr1) = (pr[2 * idx], pr[2 * idx + 1]);
+                    let dpr = pr1.sub(pr0);
+                    let pr2 = pr0.add(two.mul(dpr));
+
+                    let (ql0, ql1) = (ql[2 * idx], ql[2 * idx + 1]);
+                    let dql = ql1.sub(ql0);
+                    let ql2 = ql0.add(two.mul(dql));
+
+                    let (qr0, qr1) = (qr[2 * idx], qr[2 * idx + 1]);
+                    let dqr = qr1.sub(qr0);
+                    let qr2 = qr0.add(two.mul(dqr));
+
+                    let n0 = pl0.mul(qr0).add(pr0.mul(ql0));
+                    let d0 = ql0.mul(qr0);
+                    let n1 = pl1.mul(qr1).add(pr1.mul(ql1));
+                    let d1 = ql1.mul(qr1);
+                    let n2 = pl2.mul(qr2).add(pr2.mul(ql2));
+                    let d2 = ql2.mul(qr2);
+                    let ninf = dpl.mul(dqr).add(dpr.mul(dql));
+                    let dinf = dql.mul(dqr);
+
+                    [
+                        eq_eta_n.mul(n0).add(eq_eta_d.mul(d0)),
+                        eq_eta_n.mul(n1).add(eq_eta_d.mul(d1)),
+                        eq_eta_n.mul(n2).add(eq_eta_d.mul(d2)),
+                        eq_eta_n.mul(ninf).add(eq_eta_d.mul(dinf)),
+                    ]
+                };
+
+                let t0 = eval_tree(&p0l, &p0r, &q0l, &q0r, Ext4::ONE, eta1);
+                let t1 = eval_tree(&p1l, &p1r, &q1l, &q1r, eta2, eta3);
+                [
+                    e0.mul(t0[0].add(t1[0])),
+                    e1.mul(t0[1].add(t1[1])),
+                    e2.mul(t0[2].add(t1[2])),
+                    de.mul(t0[3].add(t1[3])),
+                ]
+            };
+
+            let [p0_acc, p1_acc, p2_acc, pinf_acc] = if h2 >= 2048 {
+                (0..h2).into_par_iter().map(eval_idx).reduce(
+                    || [Ext4::ZERO; 4],
+                    |a, b| {
+                        [
+                            a[0].add(b[0]),
+                            a[1].add(b[1]),
+                            a[2].add(b[2]),
+                            a[3].add(b[3]),
+                        ]
+                    },
+                )
+            } else {
+                let mut acc = [Ext4::ZERO; 4];
+                for idx in 0..h2 {
+                    let x = eval_idx(idx);
+                    for k in 0..4 {
+                        acc[k] = acc[k].add(x[k]);
+                    }
+                }
+                acc
+            };
+
+            let msg = CubicExt4RoundMsg {
+                p0: p0_acc,
+                p1: p1_acc,
+                p2: p2_acc,
+                p_inf: pinf_acc,
+            };
+            tr.absorb_ext4(labels.c[0], msg.p0);
+            tr.absorb_ext4(labels.c[1], msg.p1);
+            tr.absorb_ext4(labels.c[2], msg.p2);
+            tr.absorb_ext4(labels.c[3], msg.p_inf);
+            rounds.push(msg);
+
+            let ch = tr.squeeze_ext4(labels.ch, true);
+            sum_chals.push(ch);
+            eq_cur = fold_ext4(&eq_cur, ch);
+            p0l = fold_ext4(&p0l, ch);
+            p0r = fold_ext4(&p0r, ch);
+            q0l = fold_ext4(&q0l, ch);
+            q0r = fold_ext4(&q0r, ch);
+            p1l = fold_ext4(&p1l, ch);
+            p1r = fold_ext4(&p1r, ch);
+            q1l = fold_ext4(&q1l, ch);
+            q1r = fold_ext4(&q1r, ch);
+        }
+
+        let (p0_lo, p0_hi, q0_lo, q0_hi) = (p0l[0], p0r[0], q0l[0], q0r[0]);
+        let (p1_lo, p1_hi, q1_lo, q1_hi) = (p1l[0], p1r[0], q1l[0], q1r[0]);
+        tr.absorb_ext4(labels.pq0[0], p0_lo);
+        tr.absorb_ext4(labels.pq0[1], p0_hi);
+        tr.absorb_ext4(labels.pq0[2], q0_lo);
+        tr.absorb_ext4(labels.pq0[3], q0_hi);
+        tr.absorb_ext4(labels.pq1[0], p1_lo);
+        tr.absorb_ext4(labels.pq1[1], p1_hi);
+        tr.absorb_ext4(labels.pq1[2], q1_lo);
+        tr.absorb_ext4(labels.pq1[3], q1_hi);
+
+        let r_bit = tr.squeeze_ext4(labels.rbit, true);
+        cur_p0 = p0_lo.add(r_bit.mul(p0_hi.sub(p0_lo)));
+        cur_q0 = q0_lo.add(r_bit.mul(q0_hi.sub(q0_lo)));
+        cur_p1 = p1_lo.add(r_bit.mul(p1_hi.sub(p1_lo)));
+        cur_q1 = q1_lo.add(r_bit.mul(q1_hi.sub(q1_lo)));
+
+        let mut next_pt = Vec::with_capacity(step + 1);
+        next_pt.push(r_bit);
+        next_pt.extend_from_slice(&sum_chals);
+        cur_pt = next_pt;
+
+        layer_proofs.push(D1bDualLayerProof {
+            rounds,
+            p0_lo,
+            p0_hi,
+            q0_lo,
+            q0_hi,
+            p1_lo,
+            p1_hi,
+            q1_lo,
+            q1_hi,
+        });
+    }
+
+    (root_q0, root_q1, layer_proofs, cur_pt)
+}
+
+fn verify_dual_fraction_trees_gkr(
+    root_q0: Ext4,
+    root_q1: Ext4,
+    m_wit: usize,
+    layers: &[D1bDualLayerProof],
+    labels: &DualD1bLabels<'_>,
+    tr: &mut CShakeTranscript,
+) -> Result<(Vec<Ext4>, Ext4, Ext4, Ext4, Ext4), String> {
+    if root_q0.is_zero() || root_q1.is_zero() {
+        return Err("D1b root_q == 0 (denominator pole)".to_string());
+    }
+    if layers.len() != m_wit + 1 {
+        return Err("D1b layer count mismatch".to_string());
+    }
+    tr.absorb_ext4(labels.root_q0, root_q0);
+    tr.absorb_ext4(labels.root_q1, root_q1);
+
+    let mut cur_pt: Vec<Ext4> = Vec::new();
+    let mut cur_p0 = Ext4::ZERO;
+    let mut cur_q0 = root_q0;
+    let mut cur_p1 = Ext4::ZERO;
+    let mut cur_q1 = root_q1;
+
+    for (step, lyr) in layers.iter().enumerate() {
+        if lyr.rounds.len() != step {
+            return Err(format!("D1b step {step} round count mismatch"));
+        }
+        let eta1 = tr.squeeze_ext4(labels.eta1, true);
+        let eta2 = tr.squeeze_ext4(labels.eta2, true);
+        let eta3 = tr.squeeze_ext4(labels.eta3, true);
+        let mut sigma = cur_p0
+            .add(eta1.mul(cur_q0))
+            .add(eta2.mul(cur_p1))
+            .add(eta3.mul(cur_q1));
+        let mut sum_chals = Vec::with_capacity(step);
+
+        for (r_idx, msg) in lyr.rounds.iter().enumerate() {
+            if msg.p0.add(msg.p1) != sigma {
+                return Err(format!(
+                    "D1b cubic sumcheck failed at step {step} round {r_idx}"
+                ));
+            }
+            tr.absorb_ext4(labels.c[0], msg.p0);
+            tr.absorb_ext4(labels.c[1], msg.p1);
+            tr.absorb_ext4(labels.c[2], msg.p2);
+            tr.absorb_ext4(labels.c[3], msg.p_inf);
+            let ch = tr.squeeze_ext4(labels.ch, true);
+            sum_chals.push(ch);
+            sigma = eval_cubic_zero_one_two_inf_ext4(msg.p0, msg.p1, msg.p2, msg.p_inf, ch);
+        }
+
+        tr.absorb_ext4(labels.pq0[0], lyr.p0_lo);
+        tr.absorb_ext4(labels.pq0[1], lyr.p0_hi);
+        tr.absorb_ext4(labels.pq0[2], lyr.q0_lo);
+        tr.absorb_ext4(labels.pq0[3], lyr.q0_hi);
+        tr.absorb_ext4(labels.pq1[0], lyr.p1_lo);
+        tr.absorb_ext4(labels.pq1[1], lyr.p1_hi);
+        tr.absorb_ext4(labels.pq1[2], lyr.q1_lo);
+        tr.absorb_ext4(labels.pq1[3], lyr.q1_hi);
+
+        let eq_eval = crate::ext4::eq_mle_ext4(&cur_pt, &sum_chals);
+        let num0 = lyr.p0_lo.mul(lyr.q0_hi).add(lyr.p0_hi.mul(lyr.q0_lo));
+        let den0 = lyr.q0_lo.mul(lyr.q0_hi);
+        let num1 = lyr.p1_lo.mul(lyr.q1_hi).add(lyr.p1_hi.mul(lyr.q1_lo));
+        let den1 = lyr.q1_lo.mul(lyr.q1_hi);
+        let comb = num0
+            .add(eta1.mul(den0))
+            .add(eta2.mul(num1))
+            .add(eta3.mul(den1));
+        if sigma != eq_eval.mul(comb) {
+            return Err(format!("D1b terminal layer check failed at step {step}"));
+        }
+
+        let r_bit = tr.squeeze_ext4(labels.rbit, true);
+        cur_p0 = lyr.p0_lo.add(r_bit.mul(lyr.p0_hi.sub(lyr.p0_lo)));
+        cur_q0 = lyr.q0_lo.add(r_bit.mul(lyr.q0_hi.sub(lyr.q0_lo)));
+        cur_p1 = lyr.p1_lo.add(r_bit.mul(lyr.p1_hi.sub(lyr.p1_lo)));
+        cur_q1 = lyr.q1_lo.add(r_bit.mul(lyr.q1_hi.sub(lyr.q1_lo)));
+
+        let mut next_pt = Vec::with_capacity(step + 1);
+        next_pt.push(r_bit);
+        next_pt.extend_from_slice(&sum_chals);
+        cur_pt = next_pt;
+    }
+
+    Ok((cur_pt, cur_p0, cur_q0, cur_p1, cur_q1))
+}
+
+const RANGE_DUAL_LABELS: DualD1bLabels<'static> = DualD1bLabels {
+    root_q0: b"d1b_root_q",
+    root_q1: b"d1b_root_q1",
+    eta1: b"d1b_eta1",
+    eta2: b"d1b_eta2",
+    eta3: b"d1b_eta3",
+    c: [b"d1b_c0", b"d1b_c1", b"d1b_c2", b"d1b_cinf"],
+    ch: b"d1b_ch",
+    pq0: [b"d1b_p0lo", b"d1b_p0hi", b"d1b_q0lo", b"d1b_q0hi"],
+    pq1: [b"d1b_p1lo", b"d1b_p1hi", b"d1b_q1lo", b"d1b_q1hi"],
+    rbit: b"d1b_rbit",
+};
+
+const PUB_DUAL_LABELS: DualD1bLabels<'static> = DualD1bLabels {
+    root_q0: b"d1b_pub_root_q",
+    root_q1: b"d1b_pub_root_q1",
+    eta1: b"d1b_pub_eta1",
+    eta2: b"d1b_pub_eta2",
+    eta3: b"d1b_pub_eta3",
+    c: [b"d1b_pub_c0", b"d1b_pub_c1", b"d1b_pub_c2", b"d1b_pub_cinf"],
+    ch: b"d1b_pub_ch",
+    pq0: [
+        b"d1b_pub_p0lo",
+        b"d1b_pub_p0hi",
+        b"d1b_pub_q0lo",
+        b"d1b_pub_q0hi",
+    ],
+    pq1: [
+        b"d1b_pub_p1lo",
+        b"d1b_pub_p1hi",
+        b"d1b_pub_q1lo",
+        b"d1b_pub_q1hi",
+    ],
+    rbit: b"d1b_pub_rbit",
+};
+
+/// Prove `forall k, rem_table[k] in [0, 2^m_tab)` via dual-pole (`~2^{-194}` collision bound)
+/// `Ext4` projective fraction-tree `D1b` LogUp-GKR! Returns `(proof, leaf_point_m_wit)`.
 pub fn prove_d1b_range_ext4(
     rem_table: &[u32],
     mult_table: &[u32],
@@ -542,209 +948,45 @@ pub fn prove_d1b_range_ext4(
     assert_eq!(rem_table.len(), n_wit);
     assert_eq!(mult_table.len(), n_tab);
 
-    let alpha = tr.squeeze_ext4(b"d1b_alpha", true);
+    let alpha0 = squeeze_non_base_ext4_d1b(tr, b"d1b_alpha");
+    let alpha1 = squeeze_non_base_ext4_d1b(tr, b"d1b_alpha1");
 
-    // Level 0 (`2^{m_wit + 1}` leaves):
-    //   `0 .. n_wit`: `P = 1`, `Q = alpha - rem_table[x]`
-    //   `n_wit .. 2*n_wit`:
-    //     Under `ProveKit v2` §3.2 prefix subdomain lifting on high bits `m_tab .. m_wit` (`x_hi == 0` -> `x < n_tab`):
-    //     For `x < n_tab`: `P = -mult_table[x]`, `Q = alpha - x`.
-    //     For `x >= n_tab`: `P = 0`, `Q = alpha - (x & (n_tab - 1))` (non-zero everywhere since `alpha not in F_p`
-    //     with prob `1 - p/p^4 = 1 - p^{-3} > 1 - 2^{-92}`, and publicly evaluable in `m_tab` ops!).
     let total_leaves = n_wit * 2;
-    let mut p_zero_layers: Vec<Vec<Ext4>> = Vec::with_capacity(m_wit + 2);
-    let mut q_zero_layers: Vec<Vec<Ext4>> = Vec::with_capacity(m_wit + 2);
-
     let mut p0 = vec![Ext4::ZERO; total_leaves];
     let mut q0 = vec![Ext4::ZERO; total_leaves];
+    let mut q1 = vec![Ext4::ZERO; total_leaves];
+
     p0[..n_wit]
         .par_iter_mut()
-        .zip(q0[..n_wit].par_iter_mut())
+        .zip(q0[..n_wit].par_iter_mut().zip(q1[..n_wit].par_iter_mut()))
         .enumerate()
-        .for_each(|(x, (pd, qd))| {
+        .for_each(|(x, (pd, (qd0, qd1)))| {
+            let v = Ext4::from_bb(rem_table[x] % P_U32);
             *pd = Ext4::ONE;
-            *qd = alpha.sub(Ext4::from_bb(rem_table[x] % P_U32));
+            *qd0 = alpha0.sub(v);
+            *qd1 = alpha1.sub(v);
         });
     let mask_tab = n_tab - 1;
     p0[n_wit..]
         .par_iter_mut()
-        .zip(q0[n_wit..].par_iter_mut())
+        .zip(q0[n_wit..].par_iter_mut().zip(q1[n_wit..].par_iter_mut()))
         .enumerate()
-        .for_each(|(x, (pd, qd))| {
+        .for_each(|(x, (pd, (qd0, qd1)))| {
             if x < n_tab {
                 let m_bb = mult_table[x] % P_U32;
                 *pd = Ext4::from_bb(if m_bb == 0 { 0 } else { P_U32 - m_bb });
             } else {
                 *pd = Ext4::ZERO;
             }
-            *qd = alpha.sub(Ext4::from_bb((x & mask_tab) as u32));
+            let tv = Ext4::from_bb((x & mask_tab) as u32);
+            *qd0 = alpha0.sub(tv);
+            *qd1 = alpha1.sub(tv);
         });
+    let p1 = p0.clone();
 
-    p_zero_layers.push(p0);
-    q_zero_layers.push(q0);
+    let (root_q, root_q1, layer_proofs, cur_pt) =
+        prove_dual_fraction_trees_gkr(p0, q0, p1, q1, m_wit, &RANGE_DUAL_LABELS, tr);
 
-    // Build binary projective fraction tree (`m_wit + 1` reduction steps to 1 root pair `(root_P, root_Q)`).
-    for _lvl in 0..=m_wit {
-        let prev_p = p_zero_layers.last().unwrap();
-        let prev_q = q_zero_layers.last().unwrap();
-        let next_len = prev_p.len() / 2;
-        let mut next_p = vec![Ext4::ZERO; next_len];
-        let mut next_q = vec![Ext4::ZERO; next_len];
-        next_p
-            .par_iter_mut()
-            .zip(next_q.par_iter_mut())
-            .enumerate()
-            .for_each(|(i, (np, nq))| {
-                let pl = prev_p[2 * i];
-                let pr = prev_p[2 * i + 1];
-                let ql = prev_q[2 * i];
-                let qr = prev_q[2 * i + 1];
-                *np = pl.mul(qr).add(pr.mul(ql));
-                *nq = ql.mul(qr);
-            });
-        p_zero_layers.push(next_p);
-        q_zero_layers.push(next_q);
-    }
-
-    let root_p = p_zero_layers.last().unwrap()[0];
-    let root_q = q_zero_layers.last().unwrap()[0];
-    debug_assert!(root_p.is_zero() && !root_q.is_zero());
-
-    tr.absorb_ext4(b"d1b_root_q", root_q);
-
-    // Top-down GKR reduction from root (`lvl = m_wit`, `0` parent vars) down to leaves (`lvl = 0`, `m_wit` parent vars).
-    let mut cur_pt: Vec<Ext4> = Vec::new();
-    let mut cur_p_claim = Ext4::ZERO;
-    let mut cur_q_claim = root_q;
-    let mut layer_proofs = Vec::with_capacity(m_wit + 1);
-
-    for step in 0..=m_wit {
-        let child_lvl = m_wit - step; // child has `step + 1` variables (`1` LSB pair bit + `step` parent vars)
-        let child_p = &p_zero_layers[child_lvl];
-        let child_q = &q_zero_layers[child_lvl];
-        let num_vars = step; // `cur_pt.len() == step`
-
-        let eta = tr.squeeze_ext4(b"d1b_eta", true);
-        let _combined_claim = cur_p_claim.add(eta.mul(cur_q_claim));
-
-        // Split child tables into even (`bit 0 = 0`, length `2^num_vars`) and odd (`bit 0 = 1`, length `2^num_vars`).
-        let half = 1usize << num_vars;
-        let mut pl_cur = Vec::with_capacity(half);
-        let mut pr_cur = Vec::with_capacity(half);
-        let mut ql_cur = Vec::with_capacity(half);
-        let mut qr_cur = Vec::with_capacity(half);
-        for i in 0..half {
-            pl_cur.push(child_p[2 * i]);
-            pr_cur.push(child_p[2 * i + 1]);
-            ql_cur.push(child_q[2 * i]);
-            qr_cur.push(child_q[2 * i + 1]);
-        }
-
-        let mut eq_cur = build_eq_table_lsb_ext4(&cur_pt);
-        let mut rounds = Vec::with_capacity(num_vars);
-        let mut sum_chals = Vec::with_capacity(num_vars);
-
-        for _r in 0..num_vars {
-            let h2 = eq_cur.len() / 2;
-            let mut p0_acc = Ext4::ZERO;
-            let mut p1_acc = Ext4::ZERO;
-            let mut p2_acc = Ext4::ZERO;
-            let mut pinf_acc = Ext4::ZERO;
-            let two = Ext4::from_bb(2);
-
-            for idx in 0..h2 {
-                let e0 = eq_cur[2 * idx];
-                let e1 = eq_cur[2 * idx + 1];
-                let de = e1.sub(e0);
-                let e2 = e0.add(two.mul(de));
-
-                let pl0 = pl_cur[2 * idx];
-                let pl1 = pl_cur[2 * idx + 1];
-                let dpl = pl1.sub(pl0);
-                let pl2 = pl0.add(two.mul(dpl));
-
-                let pr0 = pr_cur[2 * idx];
-                let pr1 = pr_cur[2 * idx + 1];
-                let dpr = pr1.sub(pr0);
-                let pr2 = pr0.add(two.mul(dpr));
-
-                let ql0 = ql_cur[2 * idx];
-                let ql1 = ql_cur[2 * idx + 1];
-                let dql = ql1.sub(ql0);
-                let ql2 = ql0.add(two.mul(dql));
-
-                let qr0 = qr_cur[2 * idx];
-                let qr1 = qr_cur[2 * idx + 1];
-                let dqr = qr1.sub(qr0);
-                let qr2 = qr0.add(two.mul(dqr));
-
-                let num0 = pl0.mul(qr0).add(pr0.mul(ql0));
-                let den0 = ql0.mul(qr0);
-                p0_acc = p0_acc.add(e0.mul(num0.add(eta.mul(den0))));
-
-                let num1 = pl1.mul(qr1).add(pr1.mul(ql1));
-                let den1 = ql1.mul(qr1);
-                p1_acc = p1_acc.add(e1.mul(num1.add(eta.mul(den1))));
-
-                let num2 = pl2.mul(qr2).add(pr2.mul(ql2));
-                let den2 = ql2.mul(qr2);
-                p2_acc = p2_acc.add(e2.mul(num2.add(eta.mul(den2))));
-
-                let num_inf = dpl.mul(dqr).add(dpr.mul(dql));
-                let den_inf = dql.mul(dqr);
-                pinf_acc = pinf_acc.add(de.mul(num_inf.add(eta.mul(den_inf))));
-            }
-
-            let msg = CubicExt4RoundMsg {
-                p0: p0_acc,
-                p1: p1_acc,
-                p2: p2_acc,
-                p_inf: pinf_acc,
-            };
-            tr.absorb_ext4(b"d1b_c0", msg.p0);
-            tr.absorb_ext4(b"d1b_c1", msg.p1);
-            tr.absorb_ext4(b"d1b_c2", msg.p2);
-            tr.absorb_ext4(b"d1b_cinf", msg.p_inf);
-            rounds.push(msg);
-
-            let ch = tr.squeeze_ext4(b"d1b_ch", true);
-            sum_chals.push(ch);
-            eq_cur = fold_ext4(&eq_cur, ch);
-            pl_cur = fold_ext4(&pl_cur, ch);
-            pr_cur = fold_ext4(&pr_cur, ch);
-            ql_cur = fold_ext4(&ql_cur, ch);
-            qr_cur = fold_ext4(&qr_cur, ch);
-        }
-
-        let p_lo = pl_cur[0];
-        let p_hi = pr_cur[0];
-        let q_lo = ql_cur[0];
-        let q_hi = qr_cur[0];
-        tr.absorb_ext4(b"d1b_plo", p_lo);
-        tr.absorb_ext4(b"d1b_phi", p_hi);
-        tr.absorb_ext4(b"d1b_qlo", q_lo);
-        tr.absorb_ext4(b"d1b_qhi", q_hi);
-
-        let r_bit = tr.squeeze_ext4(b"d1b_rbit", true);
-        cur_p_claim = p_lo.add(r_bit.mul(p_hi.sub(p_lo)));
-        cur_q_claim = q_lo.add(r_bit.mul(q_hi.sub(q_lo)));
-
-        let mut next_pt = Vec::with_capacity(num_vars + 1);
-        next_pt.push(r_bit);
-        next_pt.extend_from_slice(&sum_chals);
-        cur_pt = next_pt;
-
-        layer_proofs.push(D1bLayerProof {
-            rounds,
-            p_lo,
-            p_hi,
-            q_lo,
-            q_hi,
-        });
-    }
-
-    // `cur_pt` now has length `m_wit + 1`: `cur_pt[0..m_wit]` indexes `x in [0, 2^m_wit)` and `cur_pt[m_wit]`
-    // indexes `side in {0, 1}`!
     let z_leaf = cur_pt[..m_wit].to_vec();
     let rem_leaf_eval = crate::ext4::mle_eval_bb_at_ext4(rem_table, &z_leaf);
     let mult_leaf_eval = crate::ext4::mle_eval_bb_at_ext4(mult_table, &z_leaf[..m_tab]);
@@ -756,6 +998,7 @@ pub fn prove_d1b_range_ext4(
             m_wit,
             m_tab,
             root_q,
+            root_q1,
             layers: layer_proofs,
             rem_leaf_eval,
             mult_leaf_eval,
@@ -764,81 +1007,32 @@ pub fn prove_d1b_range_ext4(
     )
 }
 
-/// Standalone `D1b` LogUp-GKR verifier! Returns `z_leaf` (`m_wit` `Ext4` coords) so the caller verifies
-/// `proof.rem_leaf_eval == R_rem_pcs(z_leaf)` and `proof.mult_leaf_eval == mult_pcs(z_leaf[..m_tab])`!
+/// Standalone dual-pole `D1b` LogUp-GKR verifier! Returns `z_leaf` (`m_wit` `Ext4` coords).
 pub fn verify_d1b_range_ext4(
     proof: &D1bRangeExt4Proof,
     tr: &mut CShakeTranscript,
 ) -> Result<Vec<Ext4>, String> {
-    if proof.root_q.is_zero() {
-        return Err("D1b root_q == 0 (denominator pole)".to_string());
+    if proof.m_wit == 0 || proof.m_wit > 24 || proof.m_tab == 0 || proof.m_tab > proof.m_wit {
+        return Err("invalid D1bRangeExt4Proof dimensions".to_string());
     }
-    if proof.layers.len() != proof.m_wit + 1 {
-        return Err("D1b layer count mismatch".to_string());
-    }
-    let alpha = tr.squeeze_ext4(b"d1b_alpha", true);
-    tr.absorb_ext4(b"d1b_root_q", proof.root_q);
-
-    let mut cur_pt: Vec<Ext4> = Vec::new();
-    let mut cur_p_claim = Ext4::ZERO; // `root_P == 0` enforced!
-    let mut cur_q_claim = proof.root_q;
-
-    for (step, lyr) in proof.layers.iter().enumerate() {
-        if lyr.rounds.len() != step {
-            return Err(format!("D1b step {step} round count mismatch"));
-        }
-        let eta = tr.squeeze_ext4(b"d1b_eta", true);
-        let mut sigma = cur_p_claim.add(eta.mul(cur_q_claim));
-        let mut sum_chals = Vec::with_capacity(step);
-
-        for (r_idx, msg) in lyr.rounds.iter().enumerate() {
-            if msg.p0.add(msg.p1) != sigma {
-                return Err(format!(
-                    "D1b cubic sumcheck failed at step {step} round {r_idx}"
-                ));
-            }
-            tr.absorb_ext4(b"d1b_c0", msg.p0);
-            tr.absorb_ext4(b"d1b_c1", msg.p1);
-            tr.absorb_ext4(b"d1b_c2", msg.p2);
-            tr.absorb_ext4(b"d1b_cinf", msg.p_inf);
-            let ch = tr.squeeze_ext4(b"d1b_ch", true);
-            sum_chals.push(ch);
-            sigma = eval_cubic_zero_one_two_inf_ext4(msg.p0, msg.p1, msg.p2, msg.p_inf, ch);
-        }
-
-        tr.absorb_ext4(b"d1b_plo", lyr.p_lo);
-        tr.absorb_ext4(b"d1b_phi", lyr.p_hi);
-        tr.absorb_ext4(b"d1b_qlo", lyr.q_lo);
-        tr.absorb_ext4(b"d1b_qhi", lyr.q_hi);
-
-        let eq_eval = crate::ext4::eq_mle_ext4(&cur_pt, &sum_chals);
-        let num_val = lyr.p_lo.mul(lyr.q_hi).add(lyr.p_hi.mul(lyr.q_lo));
-        let den_val = lyr.q_lo.mul(lyr.q_hi);
-        let expected_sigma = eq_eval.mul(num_val.add(eta.mul(den_val)));
-        if sigma != expected_sigma {
-            return Err(format!("D1b terminal layer check failed at step {step}"));
-        }
-
-        let r_bit = tr.squeeze_ext4(b"d1b_rbit", true);
-        cur_p_claim = lyr.p_lo.add(r_bit.mul(lyr.p_hi.sub(lyr.p_lo)));
-        cur_q_claim = lyr.q_lo.add(r_bit.mul(lyr.q_hi.sub(lyr.q_lo)));
-
-        let mut next_pt = Vec::with_capacity(step + 1);
-        next_pt.push(r_bit);
-        next_pt.extend_from_slice(&sum_chals);
-        cur_pt = next_pt;
-    }
+    let alpha0 = squeeze_non_base_ext4_d1b(tr, b"d1b_alpha");
+    let alpha1 = squeeze_non_base_ext4_d1b(tr, b"d1b_alpha1");
+    let (cur_pt, cur_p0, cur_q0, cur_p1, cur_q1) = verify_dual_fraction_trees_gkr(
+        proof.root_q,
+        proof.root_q1,
+        proof.m_wit,
+        &proof.layers,
+        &RANGE_DUAL_LABELS,
+        tr,
+    )?;
 
     tr.absorb_ext4(b"d1b_rem_eval", proof.rem_leaf_eval);
     tr.absorb_ext4(b"d1b_mult_eval", proof.mult_leaf_eval);
 
-    // Leaf consistency check (`ProveKit v2` §3.2 prefix subdomain lift + public table `[0..2^m_tab)`):
     let z_leaf = &cur_pt[..proof.m_wit];
     let z_side = cur_pt[proof.m_wit];
 
     let p_wit = Ext4::ONE;
-    let q_wit = alpha.sub(proof.rem_leaf_eval);
-
     let mut subdomain_zero_prefix = Ext4::ONE;
     for &zb in &z_leaf[proof.m_tab..] {
         subdomain_zero_prefix = subdomain_zero_prefix.mul(Ext4::ONE.sub(zb));
@@ -849,16 +1043,22 @@ pub fn verify_d1b_range_ext4(
     for (bit, &zb) in z_leaf[..proof.m_tab].iter().enumerate() {
         iota_tab = iota_tab.add(zb.scale_bb(1u32 << bit));
     }
-    let q_tab = alpha.sub(iota_tab);
 
-    let expected_p = eq_lin_ext4(z_side, Ext4::ZERO)
-        .mul(p_wit)
-        .add(eq_lin_ext4(z_side, Ext4::ONE).mul(p_tab));
-    let expected_q = eq_lin_ext4(z_side, Ext4::ZERO)
-        .mul(q_wit)
-        .add(eq_lin_ext4(z_side, Ext4::ONE).mul(q_tab));
+    let s0 = eq_lin_ext4(z_side, Ext4::ZERO);
+    let s1 = eq_lin_ext4(z_side, Ext4::ONE);
+    let expected_p = s0.mul(p_wit).add(s1.mul(p_tab));
+    let expected_q0 = s0
+        .mul(alpha0.sub(proof.rem_leaf_eval))
+        .add(s1.mul(alpha0.sub(iota_tab)));
+    let expected_q1 = s0
+        .mul(alpha1.sub(proof.rem_leaf_eval))
+        .add(s1.mul(alpha1.sub(iota_tab)));
 
-    if cur_p_claim != expected_p || cur_q_claim != expected_q {
+    if cur_p0 != expected_p
+        || cur_p1 != expected_p
+        || cur_q0 != expected_q0
+        || cur_q1 != expected_q1
+    {
         return Err("D1b leaf witness/table equation mismatch".to_string());
     }
 
@@ -899,13 +1099,17 @@ pub fn prove_d1b_public_table_ext4(
     let m_tab = n_tab.trailing_zeros() as usize;
     assert!(m_tab <= m_wit, "pad wit_table so m_wit >= m_tab");
 
-    let alpha = tr.squeeze_ext4(b"d1b_pub_alpha", true);
+    let alpha0 = squeeze_non_base_ext4_d1b(tr, b"d1b_pub_alpha");
+    let alpha1 = squeeze_non_base_ext4_d1b(tr, b"d1b_pub_alpha1");
     let total_leaves = n_wit * 2;
     let mut p0 = vec![Ext4::ZERO; total_leaves];
     let mut q0 = vec![Ext4::ZERO; total_leaves];
+    let mut q1 = vec![Ext4::ZERO; total_leaves];
     for x in 0..n_wit {
+        let v = Ext4::from_bb(wit_table[x] % P_U32);
         p0[x] = Ext4::ONE;
-        q0[x] = alpha.sub(Ext4::from_bb(wit_table[x] % P_U32));
+        q0[x] = alpha0.sub(v);
+        q1[x] = alpha1.sub(v);
     }
     let mask_tab = n_tab - 1;
     for x in 0..n_wit {
@@ -915,127 +1119,15 @@ pub fn prove_d1b_public_table_ext4(
         } else {
             Ext4::ZERO
         };
-        q0[n_wit + x] = alpha.sub(Ext4::from_bb(pub_table[x & mask_tab] % P_U32));
+        let tv = Ext4::from_bb(pub_table[x & mask_tab] % P_U32);
+        q0[n_wit + x] = alpha0.sub(tv);
+        q1[n_wit + x] = alpha1.sub(tv);
     }
+    let p1 = p0.clone();
 
-    let mut p_zero_layers = vec![p0];
-    let mut q_zero_layers = vec![q0];
-    for _lvl in 0..=m_wit {
-        let prev_p = p_zero_layers.last().unwrap();
-        let prev_q = q_zero_layers.last().unwrap();
-        let next_len = prev_p.len() / 2;
-        let mut next_p = vec![Ext4::ZERO; next_len];
-        let mut next_q = vec![Ext4::ZERO; next_len];
-        for i in 0..next_len {
-            let pl = prev_p[2 * i];
-            let pr = prev_p[2 * i + 1];
-            let ql = prev_q[2 * i];
-            let qr = prev_q[2 * i + 1];
-            next_p[i] = pl.mul(qr).add(pr.mul(ql));
-            next_q[i] = ql.mul(qr);
-        }
-        p_zero_layers.push(next_p);
-        q_zero_layers.push(next_q);
-    }
+    let (root_q, root_q1, layer_proofs, cur_pt) =
+        prove_dual_fraction_trees_gkr(p0, q0, p1, q1, m_wit, &PUB_DUAL_LABELS, tr);
 
-    let root_q = q_zero_layers.last().unwrap()[0];
-    tr.absorb_ext4(b"d1b_pub_root_q", root_q);
-
-    let mut cur_pt: Vec<Ext4> = Vec::new();
-    let mut cur_p_claim = Ext4::ZERO;
-    let mut cur_q_claim = root_q;
-    let mut layer_proofs = Vec::with_capacity(m_wit + 1);
-    let two = Ext4::from_bb(2);
-
-    for step in 0..=m_wit {
-        let child_lvl = m_wit - step;
-        let child_p = &p_zero_layers[child_lvl];
-        let child_q = &q_zero_layers[child_lvl];
-        let eta = tr.squeeze_ext4(b"d1b_pub_eta", true);
-
-        let half = 1usize << step;
-        let mut pl_cur = (0..half).map(|i| child_p[2 * i]).collect::<Vec<_>>();
-        let mut pr_cur = (0..half).map(|i| child_p[2 * i + 1]).collect::<Vec<_>>();
-        let mut ql_cur = (0..half).map(|i| child_q[2 * i]).collect::<Vec<_>>();
-        let mut qr_cur = (0..half).map(|i| child_q[2 * i + 1]).collect::<Vec<_>>();
-        let mut eq_cur = build_eq_table_lsb_ext4(&cur_pt);
-
-        let mut rounds = Vec::with_capacity(step);
-        let mut sum_chals = Vec::with_capacity(step);
-        for _r in 0..step {
-            let h2 = eq_cur.len() / 2;
-            let mut p0_acc = Ext4::ZERO;
-            let mut p1_acc = Ext4::ZERO;
-            let mut p2_acc = Ext4::ZERO;
-            let mut pinf_acc = Ext4::ZERO;
-            for idx in 0..h2 {
-                let (e0, e1) = (eq_cur[2 * idx], eq_cur[2 * idx + 1]);
-                let de = e1.sub(e0);
-                let e2 = e0.add(two.mul(de));
-                let (pl0, pl1) = (pl_cur[2 * idx], pl_cur[2 * idx + 1]);
-                let dpl = pl1.sub(pl0);
-                let pl2 = pl0.add(two.mul(dpl));
-                let (pr0, pr1) = (pr_cur[2 * idx], pr_cur[2 * idx + 1]);
-                let dpr = pr1.sub(pr0);
-                let pr2 = pr0.add(two.mul(dpr));
-                let (ql0, ql1) = (ql_cur[2 * idx], ql_cur[2 * idx + 1]);
-                let dql = ql1.sub(ql0);
-                let ql2 = ql0.add(two.mul(dql));
-                let (qr0, qr1) = (qr_cur[2 * idx], qr_cur[2 * idx + 1]);
-                let dqr = qr1.sub(qr0);
-                let qr2 = qr0.add(two.mul(dqr));
-
-                p0_acc =
-                    p0_acc.add(e0.mul(pl0.mul(qr0).add(pr0.mul(ql0)).add(eta.mul(ql0.mul(qr0)))));
-                p1_acc =
-                    p1_acc.add(e1.mul(pl1.mul(qr1).add(pr1.mul(ql1)).add(eta.mul(ql1.mul(qr1)))));
-                p2_acc =
-                    p2_acc.add(e2.mul(pl2.mul(qr2).add(pr2.mul(ql2)).add(eta.mul(ql2.mul(qr2)))));
-                pinf_acc =
-                    pinf_acc.add(de.mul(dpl.mul(dqr).add(dpr.mul(dql)).add(eta.mul(dql.mul(dqr)))));
-            }
-            let msg = CubicExt4RoundMsg {
-                p0: p0_acc,
-                p1: p1_acc,
-                p2: p2_acc,
-                p_inf: pinf_acc,
-            };
-            tr.absorb_ext4(b"d1b_pub_c0", msg.p0);
-            tr.absorb_ext4(b"d1b_pub_c1", msg.p1);
-            tr.absorb_ext4(b"d1b_pub_c2", msg.p2);
-            tr.absorb_ext4(b"d1b_pub_cinf", msg.p_inf);
-            rounds.push(msg);
-            let ch = tr.squeeze_ext4(b"d1b_pub_ch", true);
-            sum_chals.push(ch);
-            eq_cur = fold_ext4(&eq_cur, ch);
-            pl_cur = fold_ext4(&pl_cur, ch);
-            pr_cur = fold_ext4(&pr_cur, ch);
-            ql_cur = fold_ext4(&ql_cur, ch);
-            qr_cur = fold_ext4(&qr_cur, ch);
-        }
-
-        let (p_lo, p_hi, q_lo, q_hi) = (pl_cur[0], pr_cur[0], ql_cur[0], qr_cur[0]);
-        tr.absorb_ext4(b"d1b_pub_plo", p_lo);
-        tr.absorb_ext4(b"d1b_pub_phi", p_hi);
-        tr.absorb_ext4(b"d1b_pub_qlo", q_lo);
-        tr.absorb_ext4(b"d1b_pub_qhi", q_hi);
-        let r_bit = tr.squeeze_ext4(b"d1b_pub_rbit", true);
-        cur_p_claim = p_lo.add(r_bit.mul(p_hi.sub(p_lo)));
-        cur_q_claim = q_lo.add(r_bit.mul(q_hi.sub(q_lo)));
-
-        let mut next_pt = vec![r_bit];
-        next_pt.extend_from_slice(&sum_chals);
-        cur_pt = next_pt;
-        layer_proofs.push(D1bLayerProof {
-            rounds,
-            p_lo,
-            p_hi,
-            q_lo,
-            q_hi,
-        });
-    }
-    let _ = cur_p_claim;
-    let _ = cur_q_claim;
     let z_leaf = cur_pt[..m_wit].to_vec();
     let rem_leaf_eval = crate::ext4::mle_eval_bb_at_ext4(wit_table, &z_leaf);
     let mult_leaf_eval = crate::ext4::mle_eval_bb_at_ext4(mult_table, &z_leaf[..m_tab]);
@@ -1047,6 +1139,7 @@ pub fn prove_d1b_public_table_ext4(
             m_wit,
             m_tab,
             root_q,
+            root_q1,
             layers: layer_proofs,
             rem_leaf_eval,
             mult_leaf_eval,
@@ -1060,56 +1153,22 @@ pub fn verify_d1b_public_table_ext4(
     proof: &D1bRangeExt4Proof,
     tr: &mut CShakeTranscript,
 ) -> Result<Vec<Ext4>, String> {
+    if proof.m_wit == 0 || proof.m_wit > 24 || proof.m_tab == 0 || proof.m_tab > proof.m_wit {
+        return Err("invalid D1bRangeExt4Proof dimensions".to_string());
+    }
     if !pub_table.len().is_power_of_two() || pub_table.len() != (1usize << proof.m_tab) {
         return Err("public table size mismatch".to_string());
     }
-    if proof.root_q.is_zero() || proof.layers.len() != proof.m_wit + 1 {
-        return Err("D1b public-table root_q == 0 or layer count mismatch".to_string());
-    }
-    let alpha = tr.squeeze_ext4(b"d1b_pub_alpha", true);
-    tr.absorb_ext4(b"d1b_pub_root_q", proof.root_q);
-
-    let mut cur_pt: Vec<Ext4> = Vec::new();
-    let mut cur_p_claim = Ext4::ZERO;
-    let mut cur_q_claim = proof.root_q;
-
-    for (step, lyr) in proof.layers.iter().enumerate() {
-        if lyr.rounds.len() != step {
-            return Err("D1b public-table round count mismatch".to_string());
-        }
-        let eta = tr.squeeze_ext4(b"d1b_pub_eta", true);
-        let mut sigma = cur_p_claim.add(eta.mul(cur_q_claim));
-        let mut sum_chals = Vec::with_capacity(step);
-        for msg in &lyr.rounds {
-            if msg.p0.add(msg.p1) != sigma {
-                return Err("D1b public-table sumcheck round mismatch".to_string());
-            }
-            tr.absorb_ext4(b"d1b_pub_c0", msg.p0);
-            tr.absorb_ext4(b"d1b_pub_c1", msg.p1);
-            tr.absorb_ext4(b"d1b_pub_c2", msg.p2);
-            tr.absorb_ext4(b"d1b_pub_cinf", msg.p_inf);
-            let ch = tr.squeeze_ext4(b"d1b_pub_ch", true);
-            sum_chals.push(ch);
-            sigma = eval_cubic_zero_one_two_inf_ext4(msg.p0, msg.p1, msg.p2, msg.p_inf, ch);
-        }
-        tr.absorb_ext4(b"d1b_pub_plo", lyr.p_lo);
-        tr.absorb_ext4(b"d1b_pub_phi", lyr.p_hi);
-        tr.absorb_ext4(b"d1b_pub_qlo", lyr.q_lo);
-        tr.absorb_ext4(b"d1b_pub_qhi", lyr.q_hi);
-
-        let eq_eval = crate::ext4::eq_mle_ext4(&cur_pt, &sum_chals);
-        let num_val = lyr.p_lo.mul(lyr.q_hi).add(lyr.p_hi.mul(lyr.q_lo));
-        let den_val = lyr.q_lo.mul(lyr.q_hi);
-        if sigma != eq_eval.mul(num_val.add(eta.mul(den_val))) {
-            return Err("D1b public-table terminal layer mismatch".to_string());
-        }
-        let r_bit = tr.squeeze_ext4(b"d1b_pub_rbit", true);
-        cur_p_claim = lyr.p_lo.add(r_bit.mul(lyr.p_hi.sub(lyr.p_lo)));
-        cur_q_claim = lyr.q_lo.add(r_bit.mul(lyr.q_hi.sub(lyr.q_lo)));
-        let mut next_pt = vec![r_bit];
-        next_pt.extend_from_slice(&sum_chals);
-        cur_pt = next_pt;
-    }
+    let alpha0 = squeeze_non_base_ext4_d1b(tr, b"d1b_pub_alpha");
+    let alpha1 = squeeze_non_base_ext4_d1b(tr, b"d1b_pub_alpha1");
+    let (cur_pt, cur_p0, cur_q0, cur_p1, cur_q1) = verify_dual_fraction_trees_gkr(
+        proof.root_q,
+        proof.root_q1,
+        proof.m_wit,
+        &proof.layers,
+        &PUB_DUAL_LABELS,
+        tr,
+    )?;
 
     tr.absorb_ext4(b"d1b_pub_wit_ev", proof.rem_leaf_eval);
     tr.absorb_ext4(b"d1b_pub_mult_ev", proof.mult_leaf_eval);
@@ -1122,14 +1181,21 @@ pub fn verify_d1b_public_table_ext4(
     }
     let p_tab = subdomain_zero_prefix.mul(proof.mult_leaf_eval).neg();
     let pub_tab_eval = crate::ext4::mle_eval_bb_at_ext4(pub_table, &z_leaf[..proof.m_tab]);
-    let q_tab = alpha.sub(pub_tab_eval);
-    let q_wit = alpha.sub(proof.rem_leaf_eval);
 
-    let expected_p = eq_lin_ext4(z_side, Ext4::ZERO).add(eq_lin_ext4(z_side, Ext4::ONE).mul(p_tab));
-    let expected_q = eq_lin_ext4(z_side, Ext4::ZERO)
-        .mul(q_wit)
-        .add(eq_lin_ext4(z_side, Ext4::ONE).mul(q_tab));
-    if cur_p_claim != expected_p || cur_q_claim != expected_q {
+    let s0 = eq_lin_ext4(z_side, Ext4::ZERO);
+    let s1 = eq_lin_ext4(z_side, Ext4::ONE);
+    let expected_p = s0.add(s1.mul(p_tab));
+    let expected_q0 = s0
+        .mul(alpha0.sub(proof.rem_leaf_eval))
+        .add(s1.mul(alpha0.sub(pub_tab_eval)));
+    let expected_q1 = s0
+        .mul(alpha1.sub(proof.rem_leaf_eval))
+        .add(s1.mul(alpha1.sub(pub_tab_eval)));
+    if cur_p0 != expected_p
+        || cur_p1 != expected_p
+        || cur_q0 != expected_q0
+        || cur_q1 != expected_q1
+    {
         return Err("D1b public-table leaf check failed".to_string());
     }
     Ok(z_leaf.to_vec())
@@ -1604,9 +1670,40 @@ mod tests {
 
         let mut p_tr = CShakeTranscript::new(b"d1b-test");
         let (pf, z_leaf) = prove_d1b_range_ext4(&rem, &mult, m_wit, m_tab, &mut p_tr);
+        let mut wire = Vec::new();
+        pf.write_to(&mut wire);
+        let mut cur = ByteCursor::new(&wire);
+        let pf_dec = D1bRangeExt4Proof::read_from(&mut cur).expect("D1b read_from");
+        assert_eq!(cur.remaining(), 0);
+        assert_eq!(pf_dec, pf);
+
         let mut v_tr = CShakeTranscript::new(b"d1b-test");
-        let z_ver = verify_d1b_range_ext4(&pf, &mut v_tr).expect("D1b verify");
+        let z_ver = verify_d1b_range_ext4(&pf_dec, &mut v_tr).expect("D1b verify");
         assert_eq!(z_leaf, z_ver);
+
+        // Falsifiers on dual-pole D1b (`root_q == 0`, `root_q1 == 0`, forged `rem_leaf_eval`, public-table):
+        let mut bad0 = pf.clone();
+        bad0.root_q = Ext4::ZERO;
+        assert!(verify_d1b_range_ext4(&bad0, &mut CShakeTranscript::new(b"d1b-test")).is_err());
+        let mut bad1 = pf.clone();
+        bad1.root_q1 = Ext4::ZERO;
+        assert!(verify_d1b_range_ext4(&bad1, &mut CShakeTranscript::new(b"d1b-test")).is_err());
+        let mut bad_ev = pf.clone();
+        bad_ev.rem_leaf_eval = bad_ev.rem_leaf_eval.add(Ext4::ONE);
+        assert!(verify_d1b_range_ext4(&bad_ev, &mut CShakeTranscript::new(b"d1b-test")).is_err());
+
+        let pub_tab: Vec<u32> = (0..(1usize << m_tab))
+            .map(|t| (t * 97 + 5) as u32)
+            .collect();
+        let wit_pub: Vec<u32> = rem.iter().map(|&idx| pub_tab[idx as usize]).collect();
+        let mult_pub = compute_d1b_public_table_multiplicities(&wit_pub, &pub_tab).unwrap();
+        let mut ptr_pub = CShakeTranscript::new(b"d1b-pub-test");
+        let (pf_pub, z_pub) =
+            prove_d1b_public_table_ext4(&wit_pub, &pub_tab, &mult_pub, &mut ptr_pub);
+        let mut vtr_pub = CShakeTranscript::new(b"d1b-pub-test");
+        let z_pub_v =
+            verify_d1b_public_table_ext4(&pub_tab, &pf_pub, &mut vtr_pub).expect("D1b pub verify");
+        assert_eq!(z_pub, z_pub_v);
 
         // 2. Test MXFP4 delayed-bind 0-mul E2M1 Horner with interior r_j[1] == 0 fallback!
         let log_j = 4usize;

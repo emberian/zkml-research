@@ -1,15 +1,18 @@
 #![deny(warnings)]
-//! End-to-end `--release` benchmark, `f32` reference top-1 logit/token parity check, and exhaustive
-//! 8-way adversarial layer-tamper falsifier suite for `Full24LayerQwen35Receipt` across ALL 24 layers
-//! (`18` Gated-DeltaNet + `6` Full-Attention GQA + `24` SwiGLU MLPs + `48` Layer RMSNorms +
+//! End-to-end `--release` benchmark, `f32` reference top-1 logit/token parity check, integer-millibit
+//! `[CDHZ25]` / `[DKT26]` composed RBR & QROM soundness verification (`>= 265`-bit RBR, `>= 128`-bit QROM),
+//! and exhaustive 10-way adversarial layer-tamper falsifier suite for `Full24LayerQwen35Receipt` across
+//! ALL 24 layers (`18` Gated-DeltaNet + `6` Full-Attention GQA + `24` SwiGLU MLPs + `48` Layer RMSNorms +
 //! `embed_tokens` + `final_norm` + `248,320`-vocab tied `lm_head` argmax) of `Qwen/Qwen3.5-0.8B-Base`.
 
 use qwen35audit::agent_runner::QwenBpeTokenizer;
-use qwen35audit::ext4::{Ext4, P_U32};
+use qwen35audit::ext10::Ext10;
+use qwen35audit::ext4::P_U32;
 use qwen35audit::full_model_24l_audit::{
-    execute_f32_reference_24l, prove_full_24l_qwen35_turn_from_prompt,
-    prove_tampered_full_24l_qwen35_turn, verify_full_24l_qwen35_receipt, Full24LayerQwen35Receipt,
-    Full24LayerTamperKind, PrecomputedModelWeights24L, FULL_24L_SEQ_LEN,
+    canonical_full_24l_soundness_summary, execute_f32_reference_24l,
+    prove_full_24l_qwen35_turn_from_prompt, prove_tampered_full_24l_qwen35_turn,
+    verify_full_24l_qwen35_receipt, Full24LayerQwen35Receipt, Full24LayerTamperKind,
+    PrecomputedModelWeights24L, FULL_24L_SEQ_LEN,
 };
 use qwen35audit::safetensors_mmap::{QWEN35_SAFETENSORS_FILE, QWEN35_TOKENIZER_FILE};
 use std::time::Instant;
@@ -38,13 +41,13 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
     let f32_ms = t_f32.elapsed().as_secs_f64() * 1000.0;
     let f32_decoded = tokenizer.decode_lossy(&[f32_ref.top1_token_id]);
 
-    // 2. Offline/cached `WeightModelRoot24L` commitment across all 267 checkpoint tensors:
+    // 2. Offline/cached `WeightModelRoot24L` (`Digest400`, `mc = 22, mr = 9, blow = 4`) across all 320 tensors:
     let t_setup = Instant::now();
     let weights = PrecomputedModelWeights24L::build_default()
         .expect("build 24-layer WeightModelRoot24L from safetensors");
     let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Online 24-layer batched `WhirExt4Pcs + GMaskExt4` proving:
+    // 3. Online 24-layer batched `Ext10` + Johnson-radius progressive WHIR + `GMaskExt10` proving:
     let t_prove = Instant::now();
     let receipt =
         prove_full_24l_qwen35_turn_from_prompt(&weights, &tokenizer, REAL_16_TOKEN_PROMPT)
@@ -58,7 +61,6 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
     assert_eq!(decoded_receipt, receipt);
 
     // 4. Standalone verification (`< 150 ms` target!):
-    // Warm once + measure standalone verification from deserialized `decoded_receipt`:
     verify_full_24l_qwen35_receipt(&weights.model_root, &prompt_arr, &decoded_receipt)
         .expect("standalone full 24L verification");
     let n_runs = 5usize;
@@ -69,16 +71,27 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
     }
     let verify_ms = (t_ver.elapsed().as_secs_f64() * 1000.0) / (n_runs as f64);
 
+    let snd = canonical_full_24l_soundness_summary();
+    assert!(snd.composed_union_rbr_bits >= 265_000, "{snd:?}");
+    assert!(snd.worst_round_rbr_bits >= 265_000, "{snd:?}");
+    assert!(snd.qrom_work_bits >= 128_000, "{snd:?}");
+    assert!(snd.classical_work_bits >= 190_000, "{snd:?}");
+    assert!(snd.total_interactive_rounds < 512, "{snd:?}");
+
     let int_decoded = tokenizer.decode_lossy(&[receipt.emitted_next_token_id]);
     println!(
-        "\n=== Full 24-Layer Qwen3.5-0.8B-Base Batched WhirExt4Pcs + GMaskExt4 Receipt ===\n\
+        "\n=== Full 24-Layer Qwen3.5-0.8B-Base Ext10 + Digest400 Johnson-WHIR Receipt ===\n\
          prompt ({} BPE tokens): {:?} -> {:?}\n\
          f32 24L reference:      top1 = {} ({:?}, logit = {:.4}) [{:.2} ms]\n\
          proved 24L integer:     top1 = {} ({:?}, scaled_logit = {:.4})\n\
          WeightModelRoot24L:     setup = {:.2} ms (max_row_l1 = {}, max_conv_l1 = {}, max_gain = {}, qk_gain = {}, scalar = {})\n\
          24L online prove:       {:.2} ms\n\
          24L standalone verify:  {:.2} ms (budget < 150.0 ms)\n\
-         wire receipt size:      {} B ({:.2} KiB)",
+         wire receipt size:      {} B ({:.2} KiB, vs prior 3,867,720 B)\n\
+         composed soundness:     field = {} mb, digest = {} mb, rounds k = {} (< 512)\n\
+                                 worst_round_rbr = {} mb ({:.3} bits), composed_union_rbr = {} mb ({:.3} bits)\n\
+                                 qrom_work_bits = {} mb ({:.3} bits; from_worst = {} mb), classical_work_bits = {} mb ({:.3} bits)\n\
+                                 subprotocol unions: d1b = {} mb, einsum = {} mb, pubw_whir = {} mb (m={}, mask={} mb), onl_whir = {} mb (m={}, mask={} mb)",
         prompt_arr.len(),
         REAL_16_TOKEN_PROMPT,
         prompt_arr,
@@ -99,9 +112,28 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
         verify_ms,
         wire_bytes.len(),
         wire_kib,
+        snd.field_millibits,
+        snd.digest_millibits,
+        snd.total_interactive_rounds,
+        snd.worst_round_rbr_bits,
+        (snd.worst_round_rbr_bits as f64) / 1000.0,
+        snd.composed_union_rbr_bits,
+        (snd.composed_union_rbr_bits as f64) / 1000.0,
+        snd.qrom_work_bits,
+        (snd.qrom_work_bits as f64) / 1000.0,
+        snd.qrom_work_bits_from_worst_round,
+        snd.classical_work_bits,
+        (snd.classical_work_bits as f64) / 1000.0,
+        snd.d1b_union_rbr_bits,
+        snd.einsum_union_rbr_bits,
+        snd.pub_weight_whir_union_bits,
+        snd.pub_weight_mask_m,
+        snd.pub_weight_mask_bits,
+        snd.online_whir_union_bits,
+        snd.online_mask_m,
+        snd.online_mask_bits,
     );
 
-    // Assert exact top-1 token parity vs 24-layer `f32` reference forward pass:
     assert_eq!(
         receipt.emitted_next_token_id, f32_ref.top1_token_id,
         "24-layer proved top-1 token {} ({:?}) != f32 reference {} ({:?})",
@@ -115,10 +147,11 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
         );
     }
 
-    // Post-audit typed/wire invariant guards (`gpt-6.2-astra` `M3` + `L1`):
+    // Canonical wire & typed invariant guards:
     {
         let mut malleated = decoded_receipt.clone();
-        malleated.online_whir_proof.final_lockstep_sc = vec![[Ext4::ONE, Ext4::ZERO, Ext4::ZERO]];
+        malleated.online_whir_proof.final_lockstep_sc =
+            vec![[Ext10::ONE, Ext10::ZERO, Ext10::ZERO]];
         let err = verify_full_24l_qwen35_receipt(&weights.model_root, &prompt_arr, &malleated)
             .expect_err("non-zero reserved final_lockstep_sc must be rejected");
         assert!(err.contains("final_lockstep_sc"), "unexpected error: {err}");
@@ -126,14 +159,14 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
         let mut non_canon = decoded_receipt.clone();
         non_canon.linear_point_evals[0].0[0] = P_U32;
         let err_nc = verify_full_24l_qwen35_receipt(&weights.model_root, &prompt_arr, &non_canon)
-            .expect_err("non-canonical Ext4 limb must be rejected");
+            .expect_err("non-canonical Ext10 limb must be rejected");
         assert!(
             err_nc.contains("non-canonical"),
             "unexpected error: {err_nc}"
         );
     }
 
-    // 5. Exhaustive 10-Way Adversarial Layer-Tamper Falsifier Suite (freshly committed & re-proved, pinning exact rejection boundary!):
+    // 5. Exhaustive 10-Way Adversarial Layer-Tamper Falsifier Suite:
     let all_tampers: [(Full24LayerTamperKind, &str); 10] = [
         (
             Full24LayerTamperKind::EmbedTokensHIn0,
@@ -141,23 +174,23 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
         ),
         (
             Full24LayerTamperKind::Layer0GdnWyUwy,
-            "BlindedEinSumExt4Proof round 0 failed",
+            "BlindedEinSumExt10Proof round 0 failed",
         ),
         (
             Full24LayerTamperKind::Layer3GqaQkRopeSoftmax,
-            "BlindedEinSumExt4Proof round 0 failed",
+            "BlindedEinSumExt10Proof round 0 failed",
         ),
         (
             Full24LayerTamperKind::Layer11GqaOProj,
-            "BlindedEinSumExt4Proof round 0 failed",
+            "BlindedEinSumExt10Proof round 0 failed",
         ),
         (
             Full24LayerTamperKind::Layer14SwiGluSiluDownProj,
-            "BlindedEinSumExt4Proof round 0 failed",
+            "BlindedEinSumExt10Proof round 0 failed",
         ),
         (
             Full24LayerTamperKind::Layer14SwiGluMul,
-            "BlindedEinSumExt4Proof round 0 failed",
+            "BlindedEinSumExt10Proof round 0 failed",
         ),
         (
             Full24LayerTamperKind::Layer14SwiGluSiluLut,
@@ -169,7 +202,7 @@ fn test_full_24l_qwen35_end_to_end_turn_and_all_8_falsifiers() {
         ),
         (
             Full24LayerTamperKind::Layer22RmsNormScale,
-            "BlindedEinSumExt4Proof round 0 failed",
+            "BlindedEinSumExt10Proof round 0 failed",
         ),
         (
             Full24LayerTamperKind::FinalLmHeadArgmaxToken,

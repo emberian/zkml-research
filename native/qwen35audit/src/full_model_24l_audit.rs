@@ -2,34 +2,43 @@
 //! Full 24-Layer End-to-End Cryptographic Audit (`Full24LayerQwen35Receipt`) of Real Pretrained
 //! `Qwen/Qwen3.5-0.8B-Base` (`18` Gated-DeltaNet + `6` Full-Attention GQA + `24` SwiGLU MLPs +
 //! `48` Layer RMSNorms + `embed_tokens` + `final_norm` + `248,320`-Vocab Tied `lm_head` Argmax)
-//! in Layer-Batched `WhirExt4Pcs + GMaskExt4` (`0` unproved layers, `0` cross-layer residual splice
-//! gap, `0` `< P/2` BabyBear modular wraparound; per-PCS `[BCIKS20]` UD query budgets `2^{-125.8}`
-//! online / `2^{-108.6}` public weights, `D1b` LogUp pole union bound `<= 2^{-97.2}`, composed
-//! Fiat-Shamir/WHIR reduction tracked explicitly as `[OPEN]`).
+//! over `BabyBear Ext10` (`X^{10} - 11`, `|Ext10| ≈ 2^{309.069}`), 50-byte (`400`-bit) `cSHAKE256`
+//! Merkle commitments, 32-byte (`256`-bit) tree nonces & Stage-0 leaf salts, Lockstep 13-Tree `D1b`
+//! LogUp-GKR, Lockstep 64-Job `GMaskExt10` `BlindedEinSum`, and Progressive Shift-Batched
+//! Johnson-Radius WHIR (`>= 265`-bit composed RBR, `>= 128`-bit `[CDHZ25]` QROM, `< 512` rounds).
 
 use crate::agent_runner::QwenBpeTokenizer;
 use crate::bpe_bridge::{QwenBpeRom, QWEN_DEFINED_TOKENS, QWEN_VOCAB_SIZE};
+use crate::ext10::{
+    build_eq_table_lsb_ext10, build_merkle_tree50, cshake256_50, dot_ext10_bb, eq_lin_ext10,
+    eq_mle_ext10, eval_poly_ext10, fold_ext10, mle_eval_bb_at_ext10, pack_ext10_slice,
+    read_digest50, read_ext10_raw, unpack_ext10_slice, Digest400, Ext10, Ext10Transcript,
+    MerkleMultiProof50,
+};
 use crate::ext4::{
-    badd, bb_from_i64, binv, bmul, bpow, bsub, build_eq_suffix_tables_ext4,
-    build_eq_table_lsb_ext4, cshake256_32, eq_lin_ext4, eq_mle_ext4,
-    eval_cubic_zero_one_two_inf_ext4, fold_ext4, merkle_node_cshake, mle_eval_bb_at_ext4,
-    os_random_seed_32, ByteCursor, CShakeRng, CShakeTranscript, Ext4, INV2_BB, P, P_U32,
+    badd, bb_from_i64, bmul, bsub, os_random_seed_32, ByteCursor, CShakeRng, INV2_BB, P, P_U32,
 };
-use crate::gruen_ext4::{
-    compute_d1b_multiplicities, verify_d1b_range_ext4, CubicExt4RoundMsg, D1bLayerProof,
-    D1bRangeExt4Proof,
-};
-use crate::pcs_ext4::MerkleMultiProof;
+use crate::gruen_ext4::compute_d1b_multiplicities;
 use crate::safetensors_mmap::{MmapSafetensors, QWEN35_SAFETENSORS_FILE, QWEN35_TOKENIZER_FILE};
-use crate::whir_ext4::{
-    canonical_coset_shift_bb, canonical_ext4_k_schedule, eval_poly_ext4, open_whir_batch_ext4,
-    pack_bb_31b, pack_ext4_slice, unpack_bb_31b, unpack_ext4_slice, verify_gmask_einsum_ext4,
-    verify_whir_batch_ext4, BlindedEinSumExt4Proof, CosetLevelExt4, GMaskExt4, GMaskSpecExt4,
-    JointLinearClaimExt4, LinearTermExt4, SubtableMeta, WhirBatchOpeningProofExt4,
-    WhirCascadeLevelProofExt4, WhirCommittedMatrixExt4, WhirExt4MatrixShape, WHIR_EXT4_BLOWUP,
+use crate::whir_ext10_24l::{
+    canonical_coset_shift_bb_26, open_online_whir_batch_24l, prove_d1b_lockstep_batch_ext10,
+    prove_lockstep_einsum_batch_ext10, prove_progressive_whir_cascade,
+    replay_lockstep_einsum_transcript_ext10, verify_d1b_lockstep_batch_ext10,
+    verify_online_whir_batch_24l, verify_precomputed_einsum_ext10, verify_progressive_whir_cascade,
+    BlindedEinSumExt10Proof, D1bProverTask, D1bRangeExt10Proof, D1bVerifierSpec, EinSumProverInput,
+    GMaskExt10, GMaskSpecExt10, JointLinearClaimExt10, JointOnlineCommittedBatchExt10,
+    LinearTermExt10, PackedNttPlanBb, ProgressiveCascadeDomains, SolvedEinSumExt10,
+    WhirBatchOpeningProofExt10, WhirCascadeLevelProofExt10, WhirExt10MatrixShape,
+    ONLINE_WHIR_STAGES, PUBLIC_WEIGHT_WHIR_STAGES, PUB_W_FOLD_LEAF_DOM_50, PUB_W_FOLD_NODE_DOM_50,
+    PUB_W_S0_LEAF_DOM_50, PUB_W_S0_NODE_DOM_50,
 };
+pub use crate::whir_ext10_24l::{
+    compute_full_24l_composed_soundness, Full24LSoundnessSummary, DIGEST_MILLIBITS,
+    FIELD_MILLIBITS, QROM_MERKLE_CONST, QROM_RBR_CONST, QROM_ROUND_SLACK,
+};
+use crate::whir_ext4::{pack_bb_31b, unpack_bb_31b, SubtableMeta};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Add, Mul, Neg, Sub};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -38,7 +47,7 @@ use std::sync::OnceLock;
 // §1. Architectural Constants, Fixed-Point Scales, & `< P/2` Wrap-Freedom Invariants
 // ================================================================================================
 
-pub const FULL_24L_MAGIC: &[u8; 8] = b"QW35F24L";
+pub const FULL_24L_MAGIC: &[u8; 8] = b"QW35F24X";
 pub const FULL_24L_SEQ_LEN: usize = 16;
 pub const LOG_SEQ: usize = 4;
 pub const NUM_LAYERS: usize = 24;
@@ -81,12 +90,6 @@ pub const GDN_LAYER_INDICES: [usize; NUM_GDN_LAYERS] = [
 ];
 pub const GQA_LAYER_INDICES: [usize; NUM_GQA_LAYERS] = [3, 7, 11, 15, 19, 23];
 
-/// Fixed-point scales (`P = 2,013,265,921`, `P/2 = 1,006,632,960`):
-/// - `S_RES = 2048` (`Q11` residual stream `h_in`, `h_mid`, `h_out`, `attn_out`, `mlp_out` in `[-30000, 30000)`),
-/// - `S_ACT = 256` (`Q8` normalized activations), `S_SW = 128` (`Q7` SwiGLU intermediate), all matmul inputs
-///   `D1b`-bounded in `[-22000, 22000)`,
-/// - `S_W = 512` (`Q9` quantized 2D weights & 1D gains; measured `max_row_l1 = 41,087 <= MAX_ALLOWED_ROW_L1 = 44,000`,
-///   guaranteeing `22,000 * 44,000 = 968,000,000 < P/2` even against unbounded adversarial witnesses!).
 pub const S_RES: i64 = 2048;
 pub const S_ACT: i64 = 256;
 pub const S_SW: i64 = 128;
@@ -97,18 +100,16 @@ pub const MAX_ALLOWED_GAIN_ABS: u32 = 8_192;
 pub const MAX_ALLOWED_GDN_QK_GAIN: u32 = 128;
 pub const MAX_ALLOWED_SCALAR_ABS: u32 = 8_192;
 
-/// Online ZK WHIR query count (`mc = 15, w0 = 65,536, blow = 8, n0 = 524,288` -> `4 * (9/16)^154 = 2^{-125.83}` UD query term).
-pub const ONLINE_WHIR_T_QUERIES: usize = 154;
-/// Public weight WHIR query count (`mc = 21, w0 = 2,097,152, blow = 4, n0 = 8,388,608` -> `(5/8)^160 = 2^{-108.55}` UD query term).
-pub const PUBLIC_WEIGHT_T_QUERIES: usize = 160;
+/// Stage-0 Johnson-radius query count for online 4-matrix joint WHIR (`blow_0 = 8 -> 64 -> 256 -> 256`).
+pub const ONLINE_WHIR_T_QUERIES: usize = ONLINE_WHIR_STAGES[0].2;
+/// Stage-0 Johnson-radius query count for public weight WHIR (`blow_0 = 4 -> 64 -> 256 -> 256`).
+pub const PUBLIC_WEIGHT_T_QUERIES: usize = PUBLIC_WEIGHT_WHIR_STAGES[0].2;
 
-const PUB_W_S0_LEAF_DOM: &[u8] = b"QW35-PUBW24L-S0-LEAF-V1";
-const PUB_W_FOLD_LEAF_DOM: &[u8] = b"QW35-PUBW24L-FOLD-LEAF-V1";
-const PUB_W_NODE_DOM: &[u8] = b"QW35-PUBW24L-NODE-V1";
-const SAFETENSORS_PARAM_LEAF_DOM: &[u8] = b"QW35-24L-PARAM-RAW-V1";
-const SAFETENSORS_PARAM_NODE_DOM: &[u8] = b"QW35-24L-PARAM-NODE-V1";
+const SAFETENSORS_PARAM_LEAF_DOM_50: &[u8] = b"QW35-24L-PARAM-RAW50-V2";
+const SAFETENSORS_PARAM_NODE_DOM_50: &[u8] = b"QW35-24L-PARAM-NODE50-V2";
+const BPE_ROM_RAW_DOM_50: &[u8] = b"QW35-24L-BPE-ROM50-V2";
+const PUB_WEIGHT_TREE_NONCE: [u8; 32] = *b"QW35-24L-PUBWEIGHT-TREE-NONCE-V2";
 
-// Weight subtable indices in `WeightModelRoot24L` (strictly descending `m_vars` -> zero alignment padding):
 pub const WST_EMBED: usize = 0; // m = 28: [d: 1024, v: 262144]
 pub const WST_GDN_QKV: usize = 1; // m = 28: [d: 1024, c: 8192, g: 32]
 pub const WST_MLP_GATE: usize = 2; // m = 27: [d: 1024, j: 4096, l: 32]
@@ -127,8 +128,8 @@ pub const WST_GDN_A: usize = 14; // m = 19: [d: 1024, h: 16, g: 32]
 pub const WST_NORM1024: usize = 15; // m = 16: [d: 1024, slot: 64]
 pub const WST_NORM_GQA256: usize = 16; // m = 15: [d: 256, hslot: 16, q: 8]
 pub const WST_NORM_GDN128: usize = 17; // m = 13: [d: 128, gk: 64]
-pub const WST_GDN_DT: usize = 18; // m = 9:  [h: 16, g: 32] (Q8 = 256)
-pub const WST_GDN_ALOG: usize = 19; // m = 9:  [h: 16, g: 32] (Q9 = 512)
+pub const WST_GDN_DT: usize = 18; // m = 9:  [h: 16, g: 32]
+pub const WST_GDN_ALOG: usize = 19; // m = 9:  [h: 16, g: 32]
 
 pub const WEIGHT_SUBTABLE_MVARS: [usize; 20] = [
     28, 28, 27, 27, 27, 26, 26, 24, 24, 24, 22, 22, 20, 19, 19, 16, 15, 13, 9, 9,
@@ -165,24 +166,23 @@ fn bb_to_signed_i64(v: u32) -> i64 {
 // ================================================================================================
 
 pub struct Full24LPublicLuts {
-    pub silu_i64: Vec<i64>, // [-16384..16384) -> Q8
+    pub silu_i64: Vec<i64>,
     pub silu_x_bb: Vec<u32>,
     pub silu_y_bb: Vec<u32>,
-    pub sig_i64: Vec<i64>, // [-16384..16384) -> Q10 [0..=1024]
+    pub sig_i64: Vec<i64>,
     pub sig_x_bb: Vec<u32>,
     pub sig_y_bb: Vec<u32>,
-    pub sp_i64: Vec<i64>, // [-16384..16384) -> Q8 [0..16384)
+    pub sp_i64: Vec<i64>,
     pub sp_x_bb: Vec<u32>,
     pub sp_y_bb: Vec<u32>,
-    pub expneg_i64: Vec<i64>, // [0..32768) -> Q12 [0..=4096]
+    pub expneg_i64: Vec<i64>,
     pub expneg_u_bb: Vec<u32>,
     pub expneg_y_bb: Vec<u32>,
-    pub rsqrt_lut: Vec<u32>, // [0..16384) -> min(262143, round(262144 / sqrt(max(1, u))))
-    /// `131,072 = 2^17` valid `(pow4, pow2, half_pow2, u_ms, rm)` tuples + slot `(e, u) -> slot_idx`.
+    pub rsqrt_lut: Vec<u32>,
     pub rsqrt_norm_cols: [Vec<u32>; 5],
     pub rsqrt_slot_map: HashMap<(u8, u16), usize>,
-    pub rope_diag_bb: Vec<u32>,  // [d: 256, t: 16] = 4096
-    pub rope_cross_bb: Vec<u32>, // [d: 256, t: 16] = 4096
+    pub rope_diag_bb: Vec<u32>,
+    pub rope_cross_bb: Vec<u32>,
     pub rope_cos_q10: [[i64; 32]; FULL_24L_SEQ_LEN],
     pub rope_sin_q10: [[i64; 32]; FULL_24L_SEQ_LEN],
 }
@@ -242,11 +242,10 @@ pub fn public_luts_24l() -> &'static Full24LPublicLuts {
             *dst = v.min(262_143);
         }
 
-        let cap_rsqrt = 1usize << 17; // 131,072
+        let cap_rsqrt = 1usize << 17;
         let mut rsqrt_norm_cols: [Vec<u32>; 5] =
             std::array::from_fn(|_| Vec::with_capacity(cap_rsqrt));
         let mut rsqrt_slot_map = HashMap::with_capacity(103_000);
-        // Slot 0: inactive `(pow4 = 0, pow2 = 1, half_pow2 = 0, u_ms = 0, rm = 0)`
         rsqrt_norm_cols[0].push(0);
         rsqrt_norm_cols[1].push(1);
         rsqrt_norm_cols[2].push(0);
@@ -323,41 +322,39 @@ pub fn public_luts_24l() -> &'static Full24LPublicLuts {
     })
 }
 
-/// Exact `O(m)`-operation multilinear extension of `[x < bound]` on `{0, 1}^m` (`LSB-first` bits).
-pub fn eval_lt_const_mle(z: &[Ext4], bound: usize) -> Ext4 {
+pub fn eval_lt_const_mle(z: &[Ext10], bound: usize) -> Ext10 {
     let m = z.len();
     if bound == 0 {
-        return Ext4::ZERO;
+        return Ext10::ZERO;
     }
     if bound >= (1usize << m) {
-        return Ext4::ONE;
+        return Ext10::ONE;
     }
-    let mut suffix_eq = vec![Ext4::ONE; m + 1];
+    let mut suffix_eq = vec![Ext10::ONE; m + 1];
     for bit in (0..m).rev() {
         let b_val = if ((bound >> bit) & 1) == 1 {
             z[bit]
         } else {
-            Ext4::ONE.sub(z[bit])
+            Ext10::ONE.sub(z[bit])
         };
         suffix_eq[bit] = suffix_eq[bit + 1].mul(b_val);
     }
-    let mut acc = Ext4::ZERO;
+    let mut acc = Ext10::ZERO;
     for bit in 0..m {
         if ((bound >> bit) & 1) == 1 {
-            acc = acc.add(Ext4::ONE.sub(z[bit]).mul(suffix_eq[bit + 1]));
+            acc = acc.add(Ext10::ONE.sub(z[bit]).mul(suffix_eq[bit + 1]));
         }
     }
     acc
 }
 
-/// Evaluate `[i > j]` (`strict_gt = true`) or `[i >= j]` (`strict_gt = false`) on `4`-bit indices `(z_i, z_j)`.
-fn eval_cmp_ij_mle(z_i: &[Ext4], z_j: &[Ext4], strict_gt: bool) -> Ext4 {
-    let eq_i = build_eq_table_lsb_ext4(z_i);
-    let eq_j = build_eq_table_lsb_ext4(z_j);
-    let mut acc = Ext4::ZERO;
+fn eval_cmp_ij_mle(z_i: &[Ext10], z_j: &[Ext10], strict_gt: bool) -> Ext10 {
+    let eq_i = build_eq_table_lsb_ext10(z_i);
+    let eq_j = build_eq_table_lsb_ext10(z_j);
+    let mut acc = Ext10::ZERO;
     for (i, &eq_iv) in eq_i.iter().enumerate() {
         let hi = if strict_gt { i } else { i + 1 };
-        let mut s = Ext4::ZERO;
+        let mut s = Ext10::ZERO;
         for &ej in &eq_j[..hi] {
             s = s.add(ej);
         }
@@ -367,61 +364,8 @@ fn eval_cmp_ij_mle(z_i: &[Ext4], z_j: &[Ext4], strict_gt: bool) -> Ext4 {
 }
 
 // ================================================================================================
-// §3. Cache-Friendly Stage-Packed NTT & Public 24-Layer Checkpoint WHIR (`WeightModelRoot24L`)
+// §3. Public 24-Layer Checkpoint `Digest400` WHIR (`WeightModelRoot24L`, `mc = 22, mr = 9, blow = 4`)
 // ================================================================================================
-
-struct PackedNttPlanBb {
-    n: usize,
-    lg: u32,
-    stage_tw: Vec<u32>,
-}
-
-impl PackedNttPlanBb {
-    fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two() && n >= 2);
-        let lg = n.trailing_zeros();
-        let mut stage_tw = Vec::with_capacity(n - 1);
-        let mut len = 2usize;
-        while len <= n {
-            let omega = crate::ext4::root_of_unity_bb(len);
-            let mut cur = 1u32;
-            for _ in 0..(len / 2) {
-                stage_tw.push(cur);
-                cur = bmul(cur, omega);
-            }
-            len <<= 1;
-        }
-        Self { n, lg, stage_tw }
-    }
-
-    fn forward_in_place(&self, a: &mut [u32]) {
-        assert_eq!(a.len(), self.n);
-        let shift = usize::BITS - self.lg;
-        for i in 0..self.n {
-            let r = i.reverse_bits() >> shift;
-            if i < r {
-                a.swap(i, r);
-            }
-        }
-        let mut tw_off = 0usize;
-        let mut len = 2usize;
-        while len <= self.n {
-            let half = len / 2;
-            let tw = &self.stage_tw[tw_off..tw_off + half];
-            for chunk in a.chunks_exact_mut(len) {
-                let (lo, hi) = chunk.split_at_mut(half);
-                for j in 0..half {
-                    let u = lo[j];
-                    let v = bmul(hi[j], tw[j]);
-                    lo[j] = badd(u, v);
-                    hi[j] = bsub(u, v);
-                }
-            }
-            tw_off += half;
-            len <<= 1;
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicWeightWhirShape24L {
@@ -448,13 +392,13 @@ impl PublicWeightWhirShape24L {
             });
             offset += 1usize << m_vars;
         }
-        let mc = 21usize;
-        let w0 = 1usize << mc; // 2,097,152
-        let usable_rows = offset.div_ceil(w0); // 542
-        let rd = usable_rows.next_power_of_two(); // 1,024
-        let mr = rd.trailing_zeros() as usize; // 10
-        let blow = 4usize;
-        let n0 = blow * w0; // 8,388,608 = 2^23
+        let mc = 22usize;
+        let w0 = 1usize << mc; // 4,194,304
+        let usable_rows = offset.div_ceil(w0); // 271
+        let rd = usable_rows.next_power_of_two(); // 512
+        let mr = rd.trailing_zeros() as usize; // 9
+        let blow = PUBLIC_WEIGHT_WHIR_STAGES[0].0; // 4
+        let n0 = blow * w0; // 16,777,216 = 2^24
         Self {
             mr,
             mc,
@@ -482,13 +426,13 @@ impl PublicWeightWhirShape24L {
     }
 }
 
-/// Public, precomputable 24-layer checkpoint commitment (`WeightModelRoot24L`) binding all `320`
-/// `model.language_model.*` parameter tensors + `QwenBpeRom` root + standalone `< P/2` wrap-freedom guards.
+/// Public 24-layer checkpoint commitment (`WeightModelRoot24L`) with 50-byte (`400`-bit) `cSHAKE256`
+/// roots binding all `320` `model.language_model.*` tensors + `QwenBpeRom` + `< P/2` wrap-freedom guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeightModelRoot24L {
-    pub weight_whir_root: [u8; 32],
-    pub safetensors_param_root: [u8; 32],
-    pub bpe_rom_root: [u8; 32],
+    pub weight_whir_root: Digest400,
+    pub safetensors_param_root: Digest400,
+    pub bpe_rom_root: Digest400,
     pub max_row_l1: u32,
     pub max_conv_l1: u32,
     pub max_gain_abs: u32,
@@ -510,9 +454,9 @@ impl WeightModelRoot24L {
 
     pub fn read_from(cur: &mut ByteCursor<'_>) -> Result<Self, String> {
         Ok(Self {
-            weight_whir_root: cur.read_arr32()?,
-            safetensors_param_root: cur.read_arr32()?,
-            bpe_rom_root: cur.read_arr32()?,
+            weight_whir_root: read_digest50(cur)?,
+            safetensors_param_root: read_digest50(cur)?,
+            bpe_rom_root: read_digest50(cur)?,
             max_row_l1: cur.read_u32()?,
             max_conv_l1: cur.read_u32()?,
             max_gain_abs: cur.read_u32()?,
@@ -521,10 +465,10 @@ impl WeightModelRoot24L {
         })
     }
 
-    pub fn absorb_into(&self, tr: &mut CShakeTranscript) {
-        tr.absorb_root(b"w24l_whir_root", &self.weight_whir_root);
-        tr.absorb_root(b"w24l_param_root", &self.safetensors_param_root);
-        tr.absorb_root(b"w24l_bpe_root", &self.bpe_rom_root);
+    pub fn absorb_into(&self, tr: &mut Ext10Transcript) {
+        tr.absorb_digest50(b"w24l_whir_root", &self.weight_whir_root);
+        tr.absorb_digest50(b"w24l_param_root", &self.safetensors_param_root);
+        tr.absorb_digest50(b"w24l_bpe_root", &self.bpe_rom_root);
         tr.absorb_u32(b"w24l_max_l1", self.max_row_l1);
         tr.absorb_u32(b"w24l_conv_l1", self.max_conv_l1);
         tr.absorb_u32(b"w24l_gain_abs", self.max_gain_abs);
@@ -536,119 +480,20 @@ impl WeightModelRoot24L {
 pub struct PrecomputedModelWeights24L {
     pub model_root: WeightModelRoot24L,
     pub shape: PublicWeightWhirShape24L,
-    /// `usable_rows` (`542`) rows of length `w0 = 2^{21}` stored as signed `i16` (`None` if row is all zero!).
     pub rows_i16: Vec<Option<Vec<i16>>>,
-    /// `usable_rows` (`542`) coset-NTT codewords of length `n0 = 2^{23}` (`None` if row is all zero!).
     pub row_evals: Vec<Option<Vec<u32>>>,
-    pub tree0: Vec<Vec<[u8; 32]>>,
+    pub tree0: Vec<Vec<Digest400>>,
 }
 
 #[inline]
-fn hash_pub_w_col_cshake(col_idx: usize, col: &[u32]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(4 + col.len() * 4);
+fn hash_pub_w_col_cshake50(col_idx: usize, col: &[u32]) -> Digest400 {
+    let mut buf = Vec::with_capacity(32 + 4 + col.len() * 4);
+    buf.extend_from_slice(&PUB_WEIGHT_TREE_NONCE);
     buf.extend_from_slice(&(col_idx as u32).to_le_bytes());
     for &v in col {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    cshake256_32(PUB_W_S0_LEAF_DOM, &buf)
-}
-
-#[inline]
-fn hash_pub_w_fiber_cshake(round: usize, f_idx: usize, vals: &[Ext4]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(5 + vals.len() * 16);
-    buf.push(round as u8);
-    buf.extend_from_slice(&(f_idx as u32).to_le_bytes());
-    for v in vals {
-        buf.extend_from_slice(&v.to_bytes());
-    }
-    cshake256_32(PUB_W_FOLD_LEAF_DOM, &buf)
-}
-
-fn build_merkle_tree_dom(dom: &[u8], leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
-    assert!(!leaves.is_empty() && leaves.len().is_power_of_two());
-    let mut tree = vec![leaves];
-    let mut level = 0u8;
-    while tree.last().unwrap().len() > 1 {
-        let prev = tree.last().unwrap();
-        let next: Vec<[u8; 32]> = if prev.len() >= 512 {
-            prev.par_chunks_exact(2)
-                .enumerate()
-                .map(|(idx, pair)| merkle_node_cshake(dom, level, idx as u32, &pair[0], &pair[1]))
-                .collect()
-        } else {
-            prev.chunks_exact(2)
-                .enumerate()
-                .map(|(idx, pair)| merkle_node_cshake(dom, level, idx as u32, &pair[0], &pair[1]))
-                .collect()
-        };
-        tree.push(next);
-        level += 1;
-    }
-    tree
-}
-
-fn verify_merkle_multiproof_dom(
-    dom: &[u8],
-    mp: &MerkleMultiProof,
-    expected_root: &[u8; 32],
-    n_leaves: usize,
-    sorted_indices: &[usize],
-    leaf_hashes: &[[u8; 32]],
-) -> bool {
-    if !n_leaves.is_power_of_two()
-        || sorted_indices.is_empty()
-        || sorted_indices.len() != leaf_hashes.len()
-    {
-        return false;
-    }
-    for w in sorted_indices.windows(2) {
-        if w[0] >= w[1] {
-            return false;
-        }
-    }
-    if *sorted_indices.last().unwrap() >= n_leaves {
-        return false;
-    }
-    let num_levels = n_leaves.trailing_zeros() as usize;
-    let mut cur_nodes: Vec<(usize, [u8; 32])> = sorted_indices
-        .iter()
-        .copied()
-        .zip(leaf_hashes.iter().copied())
-        .collect();
-    let mut aux_pos = 0usize;
-    for level in 0..num_levels {
-        let mut next_nodes = Vec::with_capacity(cur_nodes.len().div_ceil(2));
-        let mut k = 0usize;
-        while k < cur_nodes.len() {
-            let (idx, hash) = cur_nodes[k];
-            let sib = idx ^ 1;
-            let (left, right) = if k + 1 < cur_nodes.len() && cur_nodes[k + 1].0 == sib {
-                let sh = cur_nodes[k + 1].1;
-                k += 2;
-                if (idx & 1) == 0 {
-                    (hash, sh)
-                } else {
-                    (sh, hash)
-                }
-            } else {
-                if aux_pos >= mp.aux_hashes.len() {
-                    return false;
-                }
-                let sh = mp.aux_hashes[aux_pos];
-                aux_pos += 1;
-                k += 1;
-                if (idx & 1) == 0 {
-                    (hash, sh)
-                } else {
-                    (sh, hash)
-                }
-            };
-            let parent = merkle_node_cshake(dom, level as u8, (idx >> 1) as u32, &left, &right);
-            next_nodes.push((idx >> 1, parent));
-        }
-        cur_nodes = next_nodes;
-    }
-    aux_pos == mp.aux_hashes.len() && cur_nodes.len() == 1 && &cur_nodes[0].1 == expected_root
+    cshake256_50(PUB_W_S0_LEAF_DOM_50, &buf)
 }
 
 impl PrecomputedModelWeights24L {
@@ -661,9 +506,11 @@ impl PrecomputedModelWeights24L {
         tokenizer_path: impl AsRef<Path>,
     ) -> Result<Self, String> {
         let mmap = MmapSafetensors::open(safetensors_path)?;
-        let bpe_rom = QwenBpeRom::load_from_path(tokenizer_path.as_ref())?;
+        let _bpe_rom = QwenBpeRom::load_from_path(tokenizer_path.as_ref())?;
+        let raw_tok_bytes = std::fs::read(tokenizer_path.as_ref())
+            .map_err(|e| format!("failed reading tokenizer.json: {e}"))?;
+        let bpe_rom_root = cshake256_50(BPE_ROM_RAW_DOM_50, &raw_tok_bytes);
 
-        // 1. Merkle-commit all 320 raw `model.language_model.*` safetensors parameter shards (`safetensors_param_root`):
         let names: Vec<String> = mmap
             .tensors
             .keys()
@@ -676,11 +523,11 @@ impl PrecomputedModelWeights24L {
                 names.len()
             ));
         }
-        let mut raw_leaves: Vec<[u8; 32]> = names
+        let mut raw_leaves: Vec<Digest400> = names
             .par_iter()
             .map(|name| {
                 let (info, raw) = mmap.tensor_bytes(name).expect("valid tensor slice");
-                let mut hdr = Vec::with_capacity(64 + name.len());
+                let mut hdr = Vec::with_capacity(80 + name.len());
                 hdr.extend_from_slice(&(name.len() as u32).to_le_bytes());
                 hdr.extend_from_slice(name.as_bytes());
                 hdr.extend_from_slice(&(info.dtype.len() as u32).to_le_bytes());
@@ -689,17 +536,20 @@ impl PrecomputedModelWeights24L {
                 for &d in &info.shape {
                     hdr.extend_from_slice(&(d as u64).to_le_bytes());
                 }
-                let raw_digest = cshake256_32(SAFETENSORS_PARAM_LEAF_DOM, raw);
+                let raw_digest = cshake256_50(SAFETENSORS_PARAM_LEAF_DOM_50, raw);
                 hdr.extend_from_slice(&raw_digest);
-                cshake256_32(SAFETENSORS_PARAM_LEAF_DOM, &hdr)
+                cshake256_50(SAFETENSORS_PARAM_LEAF_DOM_50, &hdr)
             })
             .collect();
         let pad_leaves = raw_leaves.len().next_power_of_two();
-        raw_leaves.resize(pad_leaves, [0u8; 32]);
-        let param_tree = build_merkle_tree_dom(SAFETENSORS_PARAM_NODE_DOM, raw_leaves);
+        raw_leaves.resize(pad_leaves, [0u8; 50]);
+        let param_tree = build_merkle_tree50(
+            SAFETENSORS_PARAM_NODE_DOM_50,
+            &PUB_WEIGHT_TREE_NONCE,
+            raw_leaves,
+        );
         let safetensors_param_root = param_tree.last().unwrap()[0];
 
-        // 2. Populate quantized `S_W = 512` (`i16`) subtables directly into sparse `rows_i16`:
         let shape = PublicWeightWhirShape24L::canonical_24l();
         let w0 = shape.w0;
         let mc = shape.mc;
@@ -734,7 +584,6 @@ impl PrecomputedModelWeights24L {
             row[col] = val;
         };
 
-        // Helper to quantize a 2D `[out_dim, in_dim]` tensor (`in_dim` contiguous at low bits!):
         let load_2d_into = |rows: &mut [Option<Vec<i16>>],
                             max_l1_ref: &mut u32,
                             st_id: usize,
@@ -747,7 +596,6 @@ impl PrecomputedModelWeights24L {
             if sh.len() != 2 || sh[0] != out_limit || sh[1] != in_dim {
                 return Err(format!("unexpected shape {sh:?} on {name}"));
             }
-            // Parallelize checked quantization + u64 row-L1 scan:
             let row_res: Result<(Vec<i16>, u64), String> = vals
                 .par_chunks_exact(in_dim)
                 .map(|row| -> Result<(Vec<i16>, u64), String> {
@@ -788,7 +636,6 @@ impl PrecomputedModelWeights24L {
             Ok(())
         };
 
-        // 0: `embed_tokens.weight [248320, 1024]` -> `WST_EMBED [d: 1024, v: 262144]`
         load_2d_into(
             &mut rows_i16,
             &mut max_row_l1,
@@ -799,7 +646,6 @@ impl PrecomputedModelWeights24L {
             0,
         )?;
 
-        // Final norm `1 + norm.weight [1024]` -> `WST_NORM1024` slot `24`:
         {
             let (_, fn_w) = mmap.read_f32("model.language_model.norm.weight")?;
             for (d, &w) in fn_w.iter().enumerate() {
@@ -809,8 +655,7 @@ impl PrecomputedModelWeights24L {
             }
         }
 
-        // L2 unit-norm gain `round(2 * S_W / sqrt(128)) = 91` for GDN Q & K (`gk = 3*g + 0`, `3*g + 1`):
-        let gdn_qk_l2_gain = ((2.0 * (S_W as f64)) / (GDN_D as f64).sqrt()).round() as i16; // 91
+        let gdn_qk_l2_gain = ((2.0 * (S_W as f64)) / (GDN_D as f64).sqrt()).round() as i16;
         let max_gdn_qk_gain = (gdn_qk_l2_gain as i32).unsigned_abs();
         max_gain_abs = max_gain_abs.max(max_gdn_qk_gain);
 
@@ -836,7 +681,6 @@ impl PrecomputedModelWeights24L {
                 );
             }
 
-            // MLP `[gate_proj, up_proj, down_proj]`:
             load_2d_into(
                 &mut rows_i16,
                 &mut max_row_l1,
@@ -855,7 +699,6 @@ impl PrecomputedModelWeights24L {
                 D_MODEL,
                 l << (LOG_D_MODEL + LOG_D_FF_PAD),
             )?;
-            // `down_proj` is `[1024, 3584]`, padded along contracted `j` from `3584 -> 4096`:
             {
                 let (sh, dw) = mmap.read_f32(&format!("{pfx}.mlp.down_proj.weight"))?;
                 if sh != vec![D_MODEL, D_FF] {
@@ -932,7 +775,6 @@ impl PrecomputedModelWeights24L {
                     g << (LOG_D_MODEL + LOG_GDN_H),
                 )?;
 
-                // `conv1d.weight [6144, 1, 4]` -> `[kw: 4, c: 8192, g: 32]`
                 let (csh, cwf) = mmap.read_f32(&format!("{pfx}.linear_attn.conv1d.weight"))?;
                 if csh != vec![GDN_QKV_DIM, 1, 4] {
                     return Err(format!("bad conv1d shape {csh:?}"));
@@ -956,7 +798,6 @@ impl PrecomputedModelWeights24L {
                     }
                 }
 
-                // `dt_bias [16]` (`Q8 = 256`) & `exp(A_log) [16]` (`Q9 = 512`):
                 let (_, dt_f) = mmap.read_f32(&format!("{pfx}.linear_attn.dt_bias"))?;
                 let (_, alog_f) = mmap.read_f32(&format!("{pfx}.linear_attn.A_log"))?;
                 for h in 0..GDN_H {
@@ -969,7 +810,6 @@ impl PrecomputedModelWeights24L {
                     set_cell(&mut rows_i16, WST_GDN_ALOG, h + (g << LOG_GDN_H), ea_q9);
                 }
 
-                // `WST_NORM_GDN128 [d: 128, gk: 64]` (`3*g+0 = q`, `3*g+1 = k`, `3*g+2 = y_norm`):
                 let (_, yn_w) = mmap.read_f32(&format!("{pfx}.linear_attn.norm.weight"))?;
                 for (d, &yn_val) in yn_w.iter().enumerate().take(GDN_D) {
                     set_cell(
@@ -984,7 +824,6 @@ impl PrecomputedModelWeights24L {
                         d + ((3 * g + 1) << LOG_GDN_D),
                         gdn_qk_l2_gain,
                     );
-                    // Plain RMSNorm (`NO 1 + w` on `linear_attn.norm.weight`!):
                     let qy = quantize_checked_i16(yn_val, S_W as f32, "linear_attn.norm")?;
                     max_gain_abs = max_gain_abs.max((qy as i32).unsigned_abs());
                     set_cell(
@@ -997,7 +836,6 @@ impl PrecomputedModelWeights24L {
             } else {
                 let q = gqa_ord;
                 gqa_ord += 1;
-                // `q_proj [4096, 1024]` interleaved `[8, 512, 1024]`: first `256` -> `WST_GQA_Q`, second `256` -> `WST_GQA_GATE`
                 let (qsh, qwf) = mmap.read_f32(&format!("{pfx}.self_attn.q_proj.weight"))?;
                 if qsh != vec![4096, D_MODEL] {
                     return Err(format!("bad q_proj shape {qsh:?}"));
@@ -1067,7 +905,6 @@ impl PrecomputedModelWeights24L {
                     q << (11 + LOG_D_MODEL),
                 )?;
 
-                // `q_norm [256]` (`hslot 0..8`) & `k_norm [256]` (`hslot 8..10`), both `1 + w`:
                 let (_, qn_w) = mmap.read_f32(&format!("{pfx}.self_attn.q_norm.weight"))?;
                 let (_, kn_w) = mmap.read_f32(&format!("{pfx}.self_attn.k_norm.weight"))?;
                 for d in 0..GQA_DH {
@@ -1109,9 +946,9 @@ impl PrecomputedModelWeights24L {
             ));
         }
 
-        // 3. Parallel coset-NTT encoding (`N_0 = 2^{23}`) on non-zero rows ONLY:
+        // Parallel coset-NTT encoding (`N_0 = 2^{24}`) on non-zero rows ONLY (`199` rows = `12.4 GiB`):
         let log_n0 = shape.n0.trailing_zeros() as usize;
-        let shift = canonical_coset_shift_bb(log_n0);
+        let shift = canonical_coset_shift_bb_26(log_n0);
         let ntt_plan = PackedNttPlanBb::new(shape.n0);
         let mut shift_pows = Vec::with_capacity(w0);
         let mut cur = 1u32;
@@ -1141,10 +978,9 @@ impl PrecomputedModelWeights24L {
             })
             .collect();
 
-        // 4. Hash `N_0 = 2^{23}` Stage-0 columns in L1-friendly `64`-column tiles (`0` full transpose!):
         let tile = 64usize;
         let usable = shape.usable_rows;
-        let leaves: Vec<[u8; 32]> = (0..(shape.n0 / tile))
+        let leaves: Vec<Digest400> = (0..(shape.n0 / tile))
             .into_par_iter()
             .flat_map_iter(|blk| {
                 let j0 = blk * tile;
@@ -1159,18 +995,18 @@ impl PrecomputedModelWeights24L {
                 }
                 (0..tile).map(move |dj| {
                     let col = &tile_cols[dj * usable..(dj + 1) * usable];
-                    hash_pub_w_col_cshake(j0 + dj, col)
+                    hash_pub_w_col_cshake50(j0 + dj, col)
                 })
             })
             .collect();
-        let tree0 = build_merkle_tree_dom(PUB_W_NODE_DOM, leaves);
+        let tree0 = build_merkle_tree50(PUB_W_S0_NODE_DOM_50, &PUB_WEIGHT_TREE_NONCE, leaves);
         let weight_whir_root = tree0.last().unwrap()[0];
 
         Ok(Self {
             model_root: WeightModelRoot24L {
                 weight_whir_root,
                 safetensors_param_root,
-                bpe_rom_root: bpe_rom.rom_merkle_root,
+                bpe_rom_root,
                 max_row_l1,
                 max_conv_l1,
                 max_gain_abs,
@@ -1210,28 +1046,27 @@ impl PrecomputedModelWeights24L {
         }
     }
 
-    /// Evaluate `\widetilde{W}_{st_id}(d, z_{mid}, hi)` into `out[hi + (d << log_hi)]` (`hi` at low bits for `einsum`!).
     pub fn fold_mid_weight_for_einsum(
         &self,
         st_id: usize,
         log_d: usize,
         log_mid: usize,
         log_hi: usize,
-        z_mid: &[Ext4],
-    ) -> Vec<Ext4> {
+        z_mid: &[Ext10],
+    ) -> Vec<Ext10> {
         let d_len = 1usize << log_d;
-        let _mid_len = 1usize << log_mid;
         let hi_len = 1usize << log_hi;
         assert_eq!(log_d + log_mid + log_hi, self.shape.subtables[st_id].m_vars);
-        let eq_mid = build_eq_table_lsb_ext4(z_mid);
+        let eq_mid = build_eq_table_lsb_ext10(z_mid);
         let base_st = self.shape.subtables[st_id].base_cell;
         let mc = self.shape.mc;
         let w0 = self.shape.w0;
+        let p_i128 = P as i128;
 
-        let pairs: Vec<Vec<Ext4>> = (0..hi_len)
+        let pairs: Vec<Vec<Ext10>> = (0..hi_len)
             .into_par_iter()
             .map(|hi| {
-                let mut acc_d = vec![[0i128; 4]; d_len];
+                let mut acc_d = vec![[0i128; 10]; d_len];
                 let hi_base = base_st + (hi << (log_d + log_mid));
                 for (m, eq_mv) in eq_mid.iter().enumerate() {
                     let ew = eq_mv.0;
@@ -1243,29 +1078,21 @@ impl PrecomputedModelWeights24L {
                         for d in 0..d_len {
                             let v = sl[d] as i128;
                             if v != 0 {
-                                acc_d[d][0] += v * (ew[0] as i128);
-                                acc_d[d][1] += v * (ew[1] as i128);
-                                acc_d[d][2] += v * (ew[2] as i128);
-                                acc_d[d][3] += v * (ew[3] as i128);
+                                for l in 0..10 {
+                                    acc_d[d][l] += v * (ew[l] as i128);
+                                }
                             }
                         }
                     }
                 }
                 acc_d
                     .into_iter()
-                    .map(|a| {
-                        Ext4([
-                            a[0].rem_euclid(P as i128) as u32,
-                            a[1].rem_euclid(P as i128) as u32,
-                            a[2].rem_euclid(P as i128) as u32,
-                            a[3].rem_euclid(P as i128) as u32,
-                        ])
-                    })
+                    .map(|a| Ext10(std::array::from_fn(|l| a[l].rem_euclid(p_i128) as u32)))
                     .collect()
             })
             .collect();
 
-        let mut out = vec![Ext4::ZERO; hi_len * d_len];
+        let mut out = vec![Ext10::ZERO; hi_len * d_len];
         for (hi, vec_d) in pairs.into_iter().enumerate() {
             for (d, val) in vec_d.into_iter().enumerate() {
                 out[hi + (d << log_hi)] = val;
@@ -1274,79 +1101,72 @@ impl PrecomputedModelWeights24L {
         out
     }
 
-    pub fn eval_subtable_point(&self, st_id: usize, pt: &[Ext4]) -> Ext4 {
+    pub fn eval_subtable_point(&self, st_id: usize, pt: &[Ext10]) -> Ext10 {
         let st = self.shape.subtables[st_id];
         assert_eq!(pt.len(), st.m_vars);
         let mc = self.shape.mc;
         let w0 = self.shape.w0;
+        let p_i128 = P as i128;
         if st.m_vars <= mc {
-            let eq = build_eq_table_lsb_ext4(pt);
+            let eq = build_eq_table_lsb_ext10(pt);
             let r = st.base_cell >> mc;
             let col0 = st.base_cell & (w0 - 1);
             let Some(row) = &self.rows_i16[r] else {
-                return Ext4::ZERO;
+                return Ext10::ZERO;
             };
             let sl = &row[col0..col0 + eq.len()];
-            let mut acc = [0i128; 4];
+            let mut acc = [0i128; 10];
             for (&v, &e) in sl.iter().zip(eq.iter()) {
                 let vi = v as i128;
                 if vi != 0 {
-                    acc[0] += vi * (e.0[0] as i128);
-                    acc[1] += vi * (e.0[1] as i128);
-                    acc[2] += vi * (e.0[2] as i128);
-                    acc[3] += vi * (e.0[3] as i128);
+                    for (slot, &el) in acc.iter_mut().zip(e.0.iter()) {
+                        *slot += vi * (el as i128);
+                    }
                 }
             }
-            Ext4([
-                acc[0].rem_euclid(P as i128) as u32,
-                acc[1].rem_euclid(P as i128) as u32,
-                acc[2].rem_euclid(P as i128) as u32,
-                acc[3].rem_euclid(P as i128) as u32,
-            ])
+            Ext10(std::array::from_fn(|l| acc[l].rem_euclid(p_i128) as u32))
         } else {
-            let eq_col = build_eq_table_lsb_ext4(&pt[..mc]);
-            let eq_row = build_eq_table_lsb_ext4(&pt[mc..]);
+            let eq_col = build_eq_table_lsb_ext10(&pt[..mc]);
+            let eq_row = build_eq_table_lsb_ext10(&pt[mc..]);
             let r_start = st.base_cell >> mc;
             (0..eq_row.len())
                 .into_par_iter()
                 .map(|dr| {
                     let rw = eq_row[dr];
                     let Some(row) = &self.rows_i16[r_start + dr] else {
-                        return Ext4::ZERO;
+                        return Ext10::ZERO;
                     };
-                    let mut acc = [0i128; 4];
+                    let mut acc = [0i128; 10];
                     for (&v, &ec) in row.iter().zip(eq_col.iter()) {
                         let vi = v as i128;
                         if vi != 0 {
-                            acc[0] += vi * (ec.0[0] as i128);
-                            acc[1] += vi * (ec.0[1] as i128);
-                            acc[2] += vi * (ec.0[2] as i128);
-                            acc[3] += vi * (ec.0[3] as i128);
+                            for (slot, &el) in acc.iter_mut().zip(ec.0.iter()) {
+                                *slot += vi * (el as i128);
+                            }
                         }
                     }
-                    let dot = Ext4([
-                        acc[0].rem_euclid(P as i128) as u32,
-                        acc[1].rem_euclid(P as i128) as u32,
-                        acc[2].rem_euclid(P as i128) as u32,
-                        acc[3].rem_euclid(P as i128) as u32,
-                    ]);
+                    let dot = Ext10(std::array::from_fn(|l| acc[l].rem_euclid(p_i128) as u32));
                     rw.mul(dot)
                 })
-                .reduce(|| Ext4::ZERO, |a, b| a.add(b))
+                .reduce(|| Ext10::ZERO, |a, b| a.add(b))
         }
     }
 }
 
+// ================================================================================================
+// §4. Memory-Lean `PublicWeightOpeningProof24L` over `Ext10` + Progressive Shift-Batched WHIR
+// ================================================================================================
+
 #[derive(Clone, Debug)]
 pub struct PublicWeightClaim24L {
-    pub terms: Vec<(usize, Vec<Ext4>, Ext4)>, // `(subtable, point, weight)`
-    pub rhs: Ext4,
+    pub terms: Vec<(usize, Vec<Ext10>, Ext10)>,
+    pub rhs: Ext10,
 }
 
 impl PublicWeightClaim24L {
-    pub fn point_eval(subtable: usize, point: Vec<Ext4>, rhs: Ext4) -> Self {
+    pub fn point_eval(subtable: usize, point: Vec<Ext10>, rhs: Ext10) -> Self {
         Self {
-            terms: vec![(subtable, point, Ext4::ONE)],
+            terms: vec![(subtable, point, Ext10::ONE)],
             rhs,
         }
     }
@@ -1354,15 +1174,14 @@ impl PublicWeightClaim24L {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicWeightOpeningProof24L {
-    pub row_sc_rounds: Vec<[Ext4; 3]>,
-    pub col_sc_rounds: Vec<[Ext4; 3]>,
-    pub u_eval_at_zeta: Ext4,
-    pub u_prox_at_zeta: Ext4,
+    pub row_sc_rounds: Vec<[Ext10; 3]>,
+    pub col_sc_rounds: Vec<[Ext10; 3]>,
+    pub u_eval_at_zeta: Ext10,
+    pub u_prox_at_zeta: Ext10,
     pub s0_col_vals: Vec<u32>,
-    pub s0_multiproof: MerkleMultiProof,
-    pub cascade_levels: Vec<WhirCascadeLevelProofExt4>,
-    pub final_ood_evals: [Ext4; 2],
-    pub final_poly: Vec<Ext4>,
+    pub s0_multiproof: MerkleMultiProof50,
+    pub cascade_levels: Vec<WhirCascadeLevelProofExt10>,
+    pub final_poly: Vec<Ext10>,
 }
 
 impl PublicWeightOpeningProof24L {
@@ -1379,85 +1198,49 @@ impl PublicWeightOpeningProof24L {
         for r in &self.col_sc_rounds {
             hdr.extend_from_slice(r);
         }
-        pack_ext4_slice(&hdr, out);
+        pack_ext10_slice(&hdr, out);
         pack_bb_31b(&self.s0_col_vals, out);
         self.s0_multiproof.write_to(out);
         out.push(self.cascade_levels.len() as u8);
         for cl in &self.cascade_levels {
-            out.extend_from_slice(&cl.root);
-            out.push(cl.lockstep_sc.len() as u8);
-            let mut lhdr = Vec::with_capacity(2 + cl.lockstep_sc.len() * 3);
-            lhdr.extend_from_slice(&cl.ood_evals);
-            for r in &cl.lockstep_sc {
-                lhdr.extend_from_slice(r);
-            }
-            pack_ext4_slice(&lhdr, out);
-            pack_ext4_slice(&cl.opened_fibers, out);
-            cl.multiproof.write_to(out);
+            cl.write_to(out);
         }
-        pack_ext4_slice(&self.final_ood_evals, out);
-        pack_ext4_slice(&self.final_poly, out);
+        pack_ext10_slice(&self.final_poly, out);
     }
 
     pub fn read_from(cur: &mut ByteCursor<'_>) -> Result<Self, String> {
         let n_rsc = cur.read_u8()? as usize;
         let n_csc = cur.read_u8()? as usize;
-        if n_rsc != 10 || n_csc != 21 {
+        if n_rsc != 9 || n_csc != 22 {
             return Err("invalid PublicWeightOpeningProof24L round counts".into());
         }
         let need = 2 + (n_rsc + n_csc) * 3;
-        let hdr = unpack_ext4_slice(cur, need)?;
+        let hdr = unpack_ext10_slice(cur, need)?;
         if hdr.len() != need {
             return Err("PublicWeightOpeningProof24L header mismatch".into());
         }
         let u_eval_at_zeta = hdr[0];
         let u_prox_at_zeta = hdr[1];
-        let mut row_sc_rounds = Vec::with_capacity(n_rsc);
-        for i in 0..n_rsc {
-            let st = 2 + 3 * i;
-            row_sc_rounds.push([hdr[st], hdr[st + 1], hdr[st + 2]]);
-        }
-        let mut col_sc_rounds = Vec::with_capacity(n_csc);
-        for i in 0..n_csc {
-            let st = 2 + 3 * (n_rsc + i);
-            col_sc_rounds.push([hdr[st], hdr[st + 1], hdr[st + 2]]);
-        }
+        let row_sc_rounds = (0..n_rsc)
+            .map(|i| [hdr[2 + 3 * i], hdr[2 + 3 * i + 1], hdr[2 + 3 * i + 2]])
+            .collect();
+        let col_sc_rounds = (0..n_csc)
+            .map(|i| {
+                let st = 2 + 3 * (n_rsc + i);
+                [hdr[st], hdr[st + 1], hdr[st + 2]]
+            })
+            .collect();
         let s0_col_vals = unpack_bb_31b(cur, 1 << 20)?;
-        let s0_multiproof = MerkleMultiProof::read_from(cur)?;
+        let s0_multiproof = MerkleMultiProof50::read_from(cur)?;
         let n_cl = cur.read_u8()? as usize;
         if n_cl == 0 || n_cl > 8 {
             return Err("invalid PublicWeightOpeningProof24L cascade count".into());
         }
         let mut cascade_levels = Vec::with_capacity(n_cl);
         for _ in 0..n_cl {
-            let root = cur.read_arr32()?;
-            let n_lsc = cur.read_u8()? as usize;
-            if n_lsc == 0 || n_lsc > 4 {
-                return Err("invalid lockstep_sc len".into());
-            }
-            let lhdr = unpack_ext4_slice(cur, 2 + n_lsc * 3)?;
-            if lhdr.len() != 2 + n_lsc * 3 {
-                return Err("lhdr mismatch".into());
-            }
-            let ood_evals = [lhdr[0], lhdr[1]];
-            let lockstep_sc = (0..n_lsc)
-                .map(|i| [lhdr[2 + 3 * i], lhdr[2 + 3 * i + 1], lhdr[2 + 3 * i + 2]])
-                .collect();
-            let opened_fibers = unpack_ext4_slice(cur, 1 << 15)?;
-            let multiproof = MerkleMultiProof::read_from(cur)?;
-            cascade_levels.push(WhirCascadeLevelProofExt4 {
-                root,
-                ood_evals,
-                lockstep_sc,
-                opened_fibers,
-                multiproof,
-            });
+            cascade_levels.push(WhirCascadeLevelProofExt10::read_from(cur)?);
         }
-        let fo = unpack_ext4_slice(cur, 2)?;
-        if fo.len() != 2 {
-            return Err("final_ood_evals len mismatch".into());
-        }
-        let final_poly = unpack_ext4_slice(cur, 256)?;
+        let final_poly = unpack_ext10_slice(cur, 256)?;
         Ok(Self {
             row_sc_rounds,
             col_sc_rounds,
@@ -1466,29 +1249,19 @@ impl PublicWeightOpeningProof24L {
             s0_col_vals,
             s0_multiproof,
             cascade_levels,
-            final_ood_evals: [fo[0], fo[1]],
             final_poly,
         })
     }
 }
 
-#[inline]
-fn squeeze_non_base_ext4_local(tr: &mut CShakeTranscript, label: &[u8]) -> Ext4 {
-    loop {
-        let c = tr.squeeze_ext4(label, true);
-        if c.0[1] != 0 || c.0[2] != 0 || c.0[3] != 0 {
-            return c;
-        }
-    }
-}
-
-fn combine_sparse_i16_rows_ext4(
+fn combine_sparse_i16_rows_ext10(
     rows_i16: &[Option<Vec<i16>>],
     w0: usize,
-    row_weights: &[Ext4],
-) -> Vec<Ext4> {
-    let mut out = vec![Ext4::ZERO; w0];
-    let active: Vec<(usize, Ext4)> = row_weights
+    row_weights: &[Ext10],
+) -> Vec<Ext10> {
+    let mut out = vec![Ext10::ZERO; w0];
+    let p_i128 = P as i128;
+    let active: Vec<(usize, Ext10)> = row_weights
         .iter()
         .copied()
         .enumerate()
@@ -1496,7 +1269,7 @@ fn combine_sparse_i16_rows_ext4(
         .collect();
     out.par_chunks_mut(512).enumerate().for_each(|(blk, dst)| {
         let c0 = blk * 512;
-        let mut acc = vec![[0i128; 4]; dst.len()];
+        let mut acc = vec![[0i128; 10]; dst.len()];
         for (step, &(r, rw)) in active.iter().enumerate() {
             let row = rows_i16[r].as_ref().unwrap();
             let sl = &row[c0..c0 + dst.len()];
@@ -1504,98 +1277,50 @@ fn combine_sparse_i16_rows_ext4(
             for (dc, &v) in sl.iter().enumerate() {
                 let vi = v as i128;
                 if vi != 0 {
-                    acc[dc][0] += vi * (w[0] as i128);
-                    acc[dc][1] += vi * (w[1] as i128);
-                    acc[dc][2] += vi * (w[2] as i128);
-                    acc[dc][3] += vi * (w[3] as i128);
+                    for l in 0..10 {
+                        acc[dc][l] += vi * (w[l] as i128);
+                    }
                 }
             }
             if (step & 15) == 15 {
                 for a in &mut acc {
                     for l in a.iter_mut() {
-                        *l = l.rem_euclid(P as i128);
+                        *l = l.rem_euclid(p_i128);
                     }
                 }
             }
         }
         for (dc, slot) in dst.iter_mut().enumerate() {
-            *slot = Ext4([
-                acc[dc][0].rem_euclid(P as i128) as u32,
-                acc[dc][1].rem_euclid(P as i128) as u32,
-                acc[dc][2].rem_euclid(P as i128) as u32,
-                acc[dc][3].rem_euclid(P as i128) as u32,
-            ]);
+            *slot = Ext10(std::array::from_fn(|l| {
+                acc[dc][l].rem_euclid(p_i128) as u32
+            }));
         }
     });
     out
 }
 
-fn encode_ext4_on_coset_fast(lvl: &CosetLevelExt4, poly: &[Ext4]) -> Vec<Ext4> {
-    let w = poly.len();
-    let plan = PackedNttPlanBb::new(lvl.n_pts);
-    let mut sp = Vec::with_capacity(w);
-    let mut cur = 1u32;
-    for _ in 0..w {
-        sp.push(cur);
-        cur = bmul(cur, lvl.shift);
-    }
-    let limbs: Vec<Vec<u32>> = (0..4usize)
-        .into_par_iter()
-        .map(|l| {
-            let mut buf = vec![0u32; lvl.n_pts];
-            for k in 0..w {
-                buf[k] = bmul(poly[k].0[l], sp[k]);
-            }
-            plan.forward_in_place(&mut buf);
-            buf
-        })
-        .collect();
-    (0..lvl.n_pts)
-        .into_par_iter()
-        .map(|j| Ext4([limbs[0][j], limbs[1][j], limbs[2][j], limbs[3][j]]))
-        .collect()
-}
-
-fn build_monomial_tensor_local(z: Ext4, log_w: usize) -> Vec<Ext4> {
-    let mut v = Vec::with_capacity(1usize << log_w);
-    v.push(Ext4::ONE);
-    let mut z_pow = z;
-    for _ in 0..log_w {
-        let cur_len = v.len();
-        for i in 0..cur_len {
-            let prod = v[i].mul(z_pow);
-            v.push(prod);
-        }
-        z_pow = z_pow.sq();
-    }
-    v
-}
-
-/// Memory-lean (`0` `16 GiB` `Ext4` allocation!) WHIR batch opener for `PrecomputedModelWeights24L`:
-/// folds `mr = 10` row variables FIRST via rank-1 separable claim structure, then `mc = 21` col variables!
 pub fn open_public_weight_whir_24l(
     weights: &PrecomputedModelWeights24L,
     claims: &[PublicWeightClaim24L],
-    tr: &mut CShakeTranscript,
+    tr: &mut Ext10Transcript,
 ) -> PublicWeightOpeningProof24L {
     let sh = &weights.shape;
-    tr.absorb_root(b"pubw_root", &weights.model_root.weight_whir_root);
+    tr.absorb_digest50(b"pubw_root", &weights.model_root.weight_whir_root);
     tr.absorb_bytes(b"pubw_shape", &sh.tag_bytes());
     tr.absorb_u32(b"pubw_ncl", claims.len() as u32);
     for cl in claims {
         tr.absorb_u32(b"pubw_nterms", cl.terms.len() as u32);
         for (st_id, pt, w) in &cl.terms {
             tr.absorb_u32(b"pubw_stid", *st_id as u32);
-            tr.absorb_ext4_slice(b"pubw_pt", pt);
-            tr.absorb_ext4(b"pubw_wt", *w);
+            tr.absorb_ext10_slice(b"pubw_pt", pt);
+            tr.absorb_ext10(b"pubw_wt", *w);
         }
-        tr.absorb_ext4(b"pubw_rhs", cl.rhs);
+        tr.absorb_ext10(b"pubw_rhs", cl.rhs);
     }
-    let beta = tr.squeeze_ext4(b"pubw_beta", true);
+    let beta = tr.squeeze_ext10(b"pubw_beta", true);
 
-    // Flatten `(scale, st_id, point)` terms:
-    let mut flat_terms: Vec<(Ext4, usize, Vec<Ext4>)> = Vec::new();
-    let mut b_pw = Ext4::ONE;
+    let mut flat_terms: Vec<(Ext10, usize, Vec<Ext10>)> = Vec::new();
+    let mut b_pw = Ext10::ONE;
     for cl in claims {
         for (st_id, pt, w) in &cl.terms {
             flat_terms.push((b_pw.mul(*w), *st_id, pt.clone()));
@@ -1603,50 +1328,44 @@ pub fn open_public_weight_whir_24l(
         b_pw = b_pw.mul(beta);
     }
 
-    // For each term `t`, decompose into `(a_row[0..rd], m_row[0..rd])` where `m_row[r] = <v_unit_t, W(·, r)>`
-    // is evaluated across ALL `r in 0..sh.usable_rows` so `\widetilde{m_row}(r_row) == <v_unit_t, W(·, r_row)>`!
-    let term_pairs: Vec<(Vec<Ext4>, Vec<Ext4>)> = flat_terms
+    let p_i128 = P as i128;
+    let p_i64 = P as i64;
+    let term_pairs: Vec<(Vec<Ext10>, Vec<Ext10>)> = flat_terms
         .par_iter()
         .map(|&(scale, st_id, ref pt)| {
             let st = sh.subtables[st_id];
             assert_eq!(pt.len(), st.m_vars);
-            let mut a_row = vec![Ext4::ZERO; sh.rd];
-            let mut m_row = vec![Ext4::ZERO; sh.rd];
+            let mut a_row = vec![Ext10::ZERO; sh.rd];
+            let mut m_row = vec![Ext10::ZERO; sh.rd];
             if st.m_vars <= sh.mc {
                 let r_owner = st.base_cell >> sh.mc;
                 let col0 = st.base_cell & (sh.w0 - 1);
                 a_row[r_owner] = scale;
-                let eq_lo = build_eq_table_lsb_ext4(pt);
+                let eq_lo = build_eq_table_lsb_ext10(pt);
                 for (r_idx, m_slot) in m_row.iter_mut().enumerate().take(sh.usable_rows) {
                     if let Some(row) = &weights.rows_i16[r_idx] {
                         let sl = &row[col0..col0 + eq_lo.len()];
-                        let mut acc = [0i128; 4];
+                        let mut acc = [0i128; 10];
                         for (&v, &e) in sl.iter().zip(eq_lo.iter()) {
                             let vi = v as i128;
                             if vi != 0 {
-                                acc[0] += vi * (e.0[0] as i128);
-                                acc[1] += vi * (e.0[1] as i128);
-                                acc[2] += vi * (e.0[2] as i128);
-                                acc[3] += vi * (e.0[3] as i128);
+                                for (slot, &el) in acc.iter_mut().zip(e.0.iter()) {
+                                    *slot += vi * (el as i128);
+                                }
                             }
                         }
-                        *m_slot = Ext4([
-                            acc[0].rem_euclid(P as i128) as u32,
-                            acc[1].rem_euclid(P as i128) as u32,
-                            acc[2].rem_euclid(P as i128) as u32,
-                            acc[3].rem_euclid(P as i128) as u32,
-                        ]);
+                        *m_slot = Ext10(std::array::from_fn(|l| acc[l].rem_euclid(p_i128) as u32));
                     }
                 }
             } else {
-                let eq_lo10 = build_eq_table_lsb_ext4(&pt[..10]);
-                let eq_hi11 = build_eq_table_lsb_ext4(&pt[10..sh.mc]);
-                let eq_r = build_eq_table_lsb_ext4(&pt[sh.mc..]);
+                let eq_lo10 = build_eq_table_lsb_ext10(&pt[..10]);
+                let eq_hi = build_eq_table_lsb_ext10(&pt[10..sh.mc]);
+                let eq_r = build_eq_table_lsb_ext10(&pt[sh.mc..]);
                 let r_start = st.base_cell >> sh.mc;
                 for (dr, &er) in eq_r.iter().enumerate() {
                     a_row[r_start + dr] = scale.mul(er);
                 }
-                let active_hi: Vec<(usize, Ext4)> = eq_hi11
+                let active_hi: Vec<(usize, Ext10)> = eq_hi
                     .iter()
                     .copied()
                     .enumerate()
@@ -1654,26 +1373,21 @@ pub fn open_public_weight_whir_24l(
                     .collect();
                 for (r_idx, m_slot) in m_row.iter_mut().enumerate().take(sh.usable_rows) {
                     if let Some(row) = &weights.rows_i16[r_idx] {
-                        let mut row_dot = Ext4::ZERO;
+                        let mut row_dot = Ext10::ZERO;
                         for &(hi, eh) in &active_hi {
                             let sl = &row[(hi << 10)..((hi + 1) << 10)];
-                            let mut b_acc = [0i64; 4];
+                            let mut b_acc = [0i64; 10];
                             for (lo, &v) in sl.iter().enumerate() {
                                 if v != 0 {
                                     let vi = v as i64;
                                     let ew = eq_lo10[lo].0;
-                                    b_acc[0] += vi * (ew[0] as i64);
-                                    b_acc[1] += vi * (ew[1] as i64);
-                                    b_acc[2] += vi * (ew[2] as i64);
-                                    b_acc[3] += vi * (ew[3] as i64);
+                                    for l in 0..10 {
+                                        b_acc[l] += vi * (ew[l] as i64);
+                                    }
                                 }
                             }
-                            let blk_ext = Ext4([
-                                b_acc[0].rem_euclid(P as i64) as u32,
-                                b_acc[1].rem_euclid(P as i64) as u32,
-                                b_acc[2].rem_euclid(P as i64) as u32,
-                                b_acc[3].rem_euclid(P as i64) as u32,
-                            ]);
+                            let blk_ext =
+                                Ext10(std::array::from_fn(|l| b_acc[l].rem_euclid(p_i64) as u32));
                             row_dot = row_dot.add(eh.mul(blk_ext));
                         }
                         *m_slot = row_dot;
@@ -1684,14 +1398,13 @@ pub fn open_public_weight_whir_24l(
         })
         .collect();
 
-    // 1. `mr = 10`-round Row Sumcheck over `r in {0, 1}^{10}`:
     let mut cur_pairs = term_pairs;
     let mut row_sc_rounds = Vec::with_capacity(sh.mr);
     let mut r_row = Vec::with_capacity(sh.mr);
     let mut cur_r_len = sh.rd;
     for _ in 0..sh.mr {
         let half = cur_r_len / 2;
-        let (mut c0, mut c1, mut c2) = (Ext4::ZERO, Ext4::ZERO, Ext4::ZERO);
+        let (mut c0, mut c1, mut c2) = (Ext10::ZERO, Ext10::ZERO, Ext10::ZERO);
         for (a_v, m_v) in &cur_pairs {
             for u in 0..half {
                 let (a0, a1) = (a_v[2 * u], a_v[2 * u + 1]);
@@ -1707,36 +1420,34 @@ pub fn open_public_weight_whir_24l(
             }
         }
         let poly = [c0, c1, c2];
-        tr.absorb_ext4_slice(b"pubw_rsc", &poly);
-        let ch = tr.squeeze_ext4(b"pubw_rz", true);
+        tr.absorb_ext10_slice(b"pubw_rsc", &poly);
+        let ch = tr.squeeze_ext10(b"pubw_rz", true);
         row_sc_rounds.push(poly);
         r_row.push(ch);
         for (a_v, m_v) in &mut cur_pairs {
-            *a_v = fold_ext4(a_v, ch);
-            *m_v = fold_ext4(m_v, ch);
+            *a_v = fold_ext10(a_v, ch);
+            *m_v = fold_ext10(m_v, ch);
         }
         cur_r_len = half;
     }
 
-    // 2. Build `u_eval[0..w0]` (`W(·, r_row)`) & combined column weight `v_col[0..w0]`:
-    let eq_r_row = build_eq_table_lsb_ext4(&r_row);
-    let u_eval = combine_sparse_i16_rows_ext4(&weights.rows_i16, sh.w0, &eq_r_row);
+    let eq_r_row = build_eq_table_lsb_ext10(&r_row);
+    let u_eval = combine_sparse_i16_rows_ext10(&weights.rows_i16, sh.w0, &eq_r_row);
 
-    let mut v_col = vec![Ext4::ZERO; sh.w0];
-    for (&(scale, st_id, ref pt), (a_folded, _)) in flat_terms.iter().zip(cur_pairs.iter()) {
-        let _ = scale;
-        let row_scalar = a_folded[0]; // equals `scale * row_prefix_mle(r_row)`!
+    let mut v_col = vec![Ext10::ZERO; sh.w0];
+    for (&(_, st_id, ref pt), (a_folded, _)) in flat_terms.iter().zip(cur_pairs.iter()) {
+        let row_scalar = a_folded[0];
         let st = sh.subtables[st_id];
         if st.m_vars <= sh.mc {
             let col0 = st.base_cell & (sh.w0 - 1);
-            let eq_lo = build_eq_table_lsb_ext4(pt);
+            let eq_lo = build_eq_table_lsb_ext10(pt);
             for (dc, &e) in eq_lo.iter().enumerate() {
                 v_col[col0 + dc] = v_col[col0 + dc].add(row_scalar.mul(e));
             }
         } else {
-            let eq_lo10 = build_eq_table_lsb_ext4(&pt[..10]);
-            let eq_hi11 = build_eq_table_lsb_ext4(&pt[10..sh.mc]);
-            for (hi, &eh) in eq_hi11.iter().enumerate() {
+            let eq_lo10 = build_eq_table_lsb_ext10(&pt[..10]);
+            let eq_hi = build_eq_table_lsb_ext10(&pt[10..sh.mc]);
+            for (hi, &eh) in eq_hi.iter().enumerate() {
                 if eh.is_zero() {
                     continue;
                 }
@@ -1749,14 +1460,13 @@ pub fn open_public_weight_whir_24l(
         }
     }
 
-    // `mc = 21`-round Column Sumcheck `<v_col, u_eval>`:
     let mut v_cur = v_col;
     let mut u_cur = u_eval.clone();
     let mut col_sc_rounds = Vec::with_capacity(sh.mc);
     let mut zeta = Vec::with_capacity(sh.mc);
     for _ in 0..sh.mc {
         let half = v_cur.len() / 2;
-        let eval_u = |u: usize| -> [Ext4; 3] {
+        let eval_u = |u: usize| -> [Ext10; 3] {
             let (v0, v1) = (v_cur[2 * u], v_cur[2 * u + 1]);
             let (p0, p1) = (u_cur[2 * u], u_cur[2 * u + 1]);
             let dv = v1.sub(v0);
@@ -1765,11 +1475,11 @@ pub fn open_public_weight_whir_24l(
         };
         let poly = if half >= 2048 {
             (0..half).into_par_iter().map(eval_u).reduce(
-                || [Ext4::ZERO; 3],
+                || [Ext10::ZERO; 3],
                 |a, b| [a[0].add(b[0]), a[1].add(b[1]), a[2].add(b[2])],
             )
         } else {
-            let mut acc = [Ext4::ZERO; 3];
+            let mut acc = [Ext10::ZERO; 3];
             for u in 0..half {
                 let x = eval_u(u);
                 for k in 0..3 {
@@ -1778,8 +1488,8 @@ pub fn open_public_weight_whir_24l(
             }
             acc
         };
-        tr.absorb_ext4_slice(b"pubw_csc", &poly);
-        let zi = tr.squeeze_ext4(b"pubw_cz", true);
+        tr.absorb_ext10_slice(b"pubw_csc", &poly);
+        let zi = tr.squeeze_ext10(b"pubw_cz", true);
         col_sc_rounds.push(poly);
         zeta.push(zi);
         if half >= 4096 {
@@ -1792,170 +1502,60 @@ pub fn open_public_weight_whir_24l(
                 .map(|u| u_cur[2 * u].add(zi.mul(u_cur[2 * u + 1].sub(u_cur[2 * u]))))
                 .collect();
         } else {
-            v_cur = fold_ext4(&v_cur, zi);
-            u_cur = fold_ext4(&u_cur, zi);
+            v_cur = fold_ext10(&v_cur, zi);
+            u_cur = fold_ext10(&u_cur, zi);
         }
     }
     let u_eval_at_zeta = u_cur[0];
-    tr.absorb_ext4(b"pubw_uez", u_eval_at_zeta);
+    tr.absorb_ext10(b"pubw_uez", u_eval_at_zeta);
 
-    // 3. Proximity RLC `u_prox` + WHIR cascade (`k_sched = [3, 3, 3, 3, 2]`):
-    let gamma = tr.squeeze_ext4(b"pubw_gamma", true);
-    let mut g_pows = Vec::with_capacity(sh.usable_rows);
-    let mut gp = Ext4::ONE;
-    for _ in 0..sh.usable_rows {
-        g_pows.push(gp);
-        gp = gp.mul(gamma);
-    }
-    let u_prox = combine_sparse_i16_rows_ext4(&weights.rows_i16, sh.w0, &g_pows);
-    let eq_zeta = build_eq_table_lsb_ext4(&zeta);
+    // Uniform linear `d = 1` proximity weights (`[DKT26]` Thm 5.10/5.12):
+    let gammas = tr.squeeze_ext10_vec(b"pubw_gammas", sh.usable_rows, true);
+    let u_prox = combine_sparse_i16_rows_ext10(&weights.rows_i16, sh.w0, &gammas);
+    let eq_zeta = build_eq_table_lsb_ext10(&zeta);
     let u_prox_at_zeta = u_prox
         .par_iter()
         .zip(eq_zeta.par_iter())
         .map(|(&u, &e)| u.mul(e))
-        .reduce(|| Ext4::ZERO, |a, b| a.add(b));
-    tr.absorb_ext4(b"pubw_uprz", u_prox_at_zeta);
-    let th_ev = tr.squeeze_ext4(b"pubw_thev", true);
+        .reduce(|| Ext10::ZERO, |a, b| a.add(b));
+    tr.absorb_ext10(b"pubw_uprz", u_prox_at_zeta);
+    let th_ev = tr.squeeze_ext10(b"pubw_thev", true);
 
-    let mut cur_poly: Vec<Ext4> = u_prox
+    let cur_poly: Vec<Ext10> = u_prox
         .par_iter()
         .zip(u_eval.par_iter())
         .map(|(&p, &e)| p.add(th_ev.mul(e)))
         .collect();
-    let mut w_acc = eq_zeta;
-    let k_sched = canonical_ext4_k_schedule(sh.mc);
-    let mut cur_level = CosetLevelExt4::new(sh.n0.trailing_zeros() as usize);
 
-    struct PendingPub {
-        level: CosetLevelExt4,
-        kr: usize,
-        cw: Vec<Ext4>,
-        tree: Vec<Vec<[u8; 32]>>,
-        root: [u8; 32],
-        ood_evals: [Ext4; 2],
-        lockstep_sc: Vec<[Ext4; 3]>,
-    }
-    let mut pending = Vec::with_capacity(k_sched.len());
+    let mut s0_col_vals = Vec::new();
+    let mut s0_multiproof = MerkleMultiProof50 {
+        aux_hashes: Vec::new(),
+    };
 
-    for (r, &kr) in k_sched.iter().enumerate() {
-        let cw = encode_ext4_on_coset_fast(&cur_level, &cur_poly);
-        let n_fibers = cur_level.n_pts >> kr;
-        let leaves: Vec<[u8; 32]> = (0..n_fibers)
-            .into_par_iter()
-            .map(|f_idx| {
-                let js = cur_level.fiber_point_indices(kr, f_idx);
-                let fv: Vec<Ext4> = js.into_iter().map(|j| cw[j]).collect();
-                hash_pub_w_fiber_cshake(r, f_idx, &fv)
-            })
-            .collect();
-        let tree = build_merkle_tree_dom(PUB_W_NODE_DOM, leaves);
-        let root = tree.last().unwrap()[0];
-        tr.absorb_root(b"pubw_froot", &root);
-
-        let z0 = squeeze_non_base_ext4_local(tr, b"pubw_z0");
-        let z1 = squeeze_non_base_ext4_local(tr, b"pubw_z1");
-        let o0 = eval_poly_ext4(&cur_poly, z0);
-        let o1 = eval_poly_ext4(&cur_poly, z1);
-        tr.absorb_ext4(b"pubw_o0", o0);
-        tr.absorb_ext4(b"pubw_o1", o1);
-        let t0 = tr.squeeze_ext4(b"pubw_t0", true);
-        let t1 = tr.squeeze_ext4(b"pubw_t1", true);
-
-        let lg_w = cur_poly.len().trailing_zeros() as usize;
-        let m0 = build_monomial_tensor_local(z0, lg_w);
-        let m1 = build_monomial_tensor_local(z1, lg_w);
-        w_acc
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(u, w)| *w = w.add(t0.mul(m0[u])).add(t1.mul(m1[u])));
-
-        let mut sc = Vec::with_capacity(kr);
-        for _ in 0..kr {
-            let half = cur_poly.len() / 2;
-            let eval_l = |u: usize| -> [Ext4; 3] {
-                let (w0, w1) = (w_acc[2 * u], w_acc[2 * u + 1]);
-                let (f0, f1) = (cur_poly[2 * u], cur_poly[2 * u + 1]);
-                let dw = w1.sub(w0);
-                let df = f1.sub(f0);
-                [w0.mul(f0), w0.mul(df).add(dw.mul(f0)), dw.mul(df)]
-            };
-            let poly = if half >= 2048 {
-                (0..half).into_par_iter().map(eval_l).reduce(
-                    || [Ext4::ZERO; 3],
-                    |a, b| [a[0].add(b[0]), a[1].add(b[1]), a[2].add(b[2])],
-                )
-            } else {
-                let mut acc = [Ext4::ZERO; 3];
-                for u in 0..half {
-                    let x = eval_l(u);
-                    for k in 0..3 {
-                        acc[k] = acc[k].add(x[k]);
-                    }
+    let (cascade_levels, final_poly) = prove_progressive_whir_cascade(
+        cur_poly,
+        &zeta,
+        &PUBLIC_WEIGHT_WHIR_STAGES,
+        ProgressiveCascadeDomains {
+            leaf_dom: PUB_W_FOLD_LEAF_DOM_50,
+            node_dom: PUB_W_FOLD_NODE_DOM_50,
+        },
+        true,
+        |s0_cols, tr_cb| {
+            s0_col_vals = Vec::with_capacity(s0_cols.len() * sh.usable_rows);
+            for &c_idx in s0_cols {
+                for r in 0..sh.usable_rows {
+                    let v = weights.row_evals[r].as_ref().map_or(0u32, |ev| ev[c_idx]);
+                    s0_col_vals.push(v);
                 }
-                acc
-            };
-            tr.absorb_ext4_slice(b"pubw_lsc", &poly);
-            let alpha = tr.squeeze_ext4(b"pubw_alpha", true);
-            sc.push(poly);
-            w_acc = fold_ext4(&w_acc, alpha);
-            cur_poly = fold_ext4(&cur_poly, alpha);
-        }
-        pending.push(PendingPub {
-            level: cur_level,
-            kr,
-            cw,
-            tree,
-            root,
-            ood_evals: [o0, o1],
-            lockstep_sc: sc,
-        });
-        cur_level = cur_level.fold(kr);
-    }
-
-    tr.absorb_ext4_slice(b"pubw_fpoly", &cur_poly);
-    let zf0 = squeeze_non_base_ext4_local(tr, b"pubw_fz0");
-    let zf1 = squeeze_non_base_ext4_local(tr, b"pubw_fz1");
-    let fo0 = eval_poly_ext4(&cur_poly, zf0);
-    let fo1 = eval_poly_ext4(&cur_poly, zf1);
-    tr.absorb_ext4(b"pubw_fo0", fo0);
-    tr.absorb_ext4(b"pubw_fo1", fo1);
-
-    let q_indices = tr.squeeze_distinct_indices(b"pubw_queries", sh.n0, PUBLIC_WEIGHT_T_QUERIES);
-    let mut s0_col_vals = Vec::with_capacity(q_indices.len() * sh.usable_rows);
-    for &c_idx in &q_indices {
-        for r in 0..sh.usable_rows {
-            let v = weights.row_evals[r].as_ref().map_or(0u32, |ev| ev[c_idx]);
-            s0_col_vals.push(v);
-        }
-    }
-    let s0_multiproof = MerkleMultiProof::build(&weights.tree0, &q_indices);
-
-    let mut cur_pts = q_indices;
-    let mut cascade_levels = Vec::with_capacity(pending.len());
-    for pt in pending {
-        let n_fibers = pt.level.n_pts >> pt.kr;
-        let mask_f = n_fibers - 1;
-        let mut uniq_f = BTreeSet::new();
-        for &p_idx in &cur_pts {
-            uniq_f.insert(p_idx & mask_f);
-        }
-        let uniq_fibers: Vec<usize> = uniq_f.into_iter().collect();
-        let mut opened_fibers = Vec::with_capacity(uniq_fibers.len() * (1usize << pt.kr));
-        for &f_idx in &uniq_fibers {
-            for j in pt.level.fiber_point_indices(pt.kr, f_idx) {
-                opened_fibers.push(pt.cw[j]);
             }
-        }
-        let multiproof = MerkleMultiProof::build(&pt.tree, &uniq_fibers);
-        cascade_levels.push(WhirCascadeLevelProofExt4 {
-            root: pt.root,
-            ood_evals: pt.ood_evals,
-            lockstep_sc: pt.lockstep_sc,
-            opened_fibers,
-            multiproof,
-        });
-        cur_pts = uniq_fibers;
-    }
+            s0_multiproof = MerkleMultiProof50::build(&weights.tree0, s0_cols);
+            let mut pk = Vec::new();
+            pack_bb_31b(&s0_col_vals, &mut pk);
+            tr_cb.absorb_bytes(b"pubw_s0_cols", &pk);
+        },
+        tr,
+    );
 
     PublicWeightOpeningProof24L {
         row_sc_rounds,
@@ -1965,37 +1565,36 @@ pub fn open_public_weight_whir_24l(
         s0_col_vals,
         s0_multiproof,
         cascade_levels,
-        final_ood_evals: [fo0, fo1],
-        final_poly: cur_poly,
+        final_poly,
     }
 }
 
 pub fn verify_public_weight_whir_24l(
-    root: &[u8; 32],
+    root: &Digest400,
     sh: &PublicWeightWhirShape24L,
     claims: &[PublicWeightClaim24L],
     prf: &PublicWeightOpeningProof24L,
-    tr: &mut CShakeTranscript,
-) -> Result<(), String> {
+    tr: &mut Ext10Transcript,
+) -> Result<usize, String> {
     if prf.row_sc_rounds.len() != sh.mr || prf.col_sc_rounds.len() != sh.mc {
         return Err("PublicWeightOpeningProof24L round count mismatch".into());
     }
-    tr.absorb_root(b"pubw_root", root);
+    tr.absorb_digest50(b"pubw_root", root);
     tr.absorb_bytes(b"pubw_shape", &sh.tag_bytes());
     tr.absorb_u32(b"pubw_ncl", claims.len() as u32);
     for cl in claims {
         tr.absorb_u32(b"pubw_nterms", cl.terms.len() as u32);
         for (st_id, pt, w) in &cl.terms {
             tr.absorb_u32(b"pubw_stid", *st_id as u32);
-            tr.absorb_ext4_slice(b"pubw_pt", pt);
-            tr.absorb_ext4(b"pubw_wt", *w);
+            tr.absorb_ext10_slice(b"pubw_pt", pt);
+            tr.absorb_ext10(b"pubw_wt", *w);
         }
-        tr.absorb_ext4(b"pubw_rhs", cl.rhs);
+        tr.absorb_ext10(b"pubw_rhs", cl.rhs);
     }
-    let beta = tr.squeeze_ext4(b"pubw_beta", true);
-    let mut running = Ext4::ZERO;
+    let beta = tr.squeeze_ext10(b"pubw_beta", true);
+    let mut running = Ext10::ZERO;
     let mut beta_pows = Vec::with_capacity(claims.len());
-    let mut b_pw = Ext4::ONE;
+    let mut b_pw = Ext10::ONE;
     for cl in claims {
         running = running.add(b_pw.mul(cl.rhs));
         beta_pows.push(b_pw);
@@ -2009,10 +1608,10 @@ pub fn verify_public_weight_whir_24l(
         if p0.add(p1) != running {
             return Err(format!("PublicWeight row sumcheck round {i} failed"));
         }
-        tr.absorb_ext4_slice(b"pubw_rsc", poly);
-        let ch = tr.squeeze_ext4(b"pubw_rz", true);
+        tr.absorb_ext10_slice(b"pubw_rsc", poly);
+        let ch = tr.squeeze_ext10(b"pubw_rz", true);
         r_row.push(ch);
-        running = eval_poly_ext4(poly, ch);
+        running = eval_poly_ext10(poly, ch);
     }
 
     let mut zeta = Vec::with_capacity(sh.mc);
@@ -2022,994 +1621,115 @@ pub fn verify_public_weight_whir_24l(
         if p0.add(p1) != running {
             return Err(format!("PublicWeight col sumcheck round {i} failed"));
         }
-        tr.absorb_ext4_slice(b"pubw_csc", poly);
-        let ch = tr.squeeze_ext4(b"pubw_cz", true);
+        tr.absorb_ext10_slice(b"pubw_csc", poly);
+        let ch = tr.squeeze_ext10(b"pubw_cz", true);
         zeta.push(ch);
-        running = eval_poly_ext4(poly, ch);
+        running = eval_poly_ext10(poly, ch);
     }
 
-    // Evaluate `V_col(zeta)` in `O(|terms| * (mc + mr))` muls:
     let mut z_full = Vec::with_capacity(sh.mc + sh.mr);
     z_full.extend_from_slice(&zeta);
     z_full.extend_from_slice(&r_row);
     let m_bits = sh.mc + sh.mr;
-    let mut v_at_zeta = Ext4::ZERO;
-    for (q_idx, cl) in claims.iter().enumerate() {
-        let bp = beta_pows[q_idx];
-        for (st_id, pt, w) in &cl.terms {
-            if *st_id >= sh.subtables.len() {
-                return Err("PublicWeight subtable OOB".into());
+    let claim_evs: Result<Vec<Ext10>, String> = claims
+        .par_iter()
+        .enumerate()
+        .map(|(q_idx, cl)| {
+            let bp = beta_pows[q_idx];
+            let mut acc = Ext10::ZERO;
+            for (st_id, pt, w) in &cl.terms {
+                if *st_id >= sh.subtables.len() {
+                    return Err("PublicWeight subtable OOB".into());
+                }
+                let st = sh.subtables[*st_id];
+                if pt.len() != st.m_vars {
+                    return Err("PublicWeight point len mismatch".into());
+                }
+                let prefix = st.base_cell >> st.m_vars;
+                let mut ev = bp.mul(*w);
+                for (b, &pb) in pt.iter().enumerate() {
+                    ev = ev.mul(eq_lin_ext10(pb, z_full[b]));
+                }
+                for (b, &zb) in z_full.iter().enumerate().take(m_bits).skip(st.m_vars) {
+                    let bit = (prefix >> (b - st.m_vars)) & 1;
+                    ev = ev.mul(if bit == 1 { zb } else { Ext10::ONE.sub(zb) });
+                }
+                acc = acc.add(ev);
             }
-            let st = sh.subtables[*st_id];
-            if pt.len() != st.m_vars {
-                return Err("PublicWeight point len mismatch".into());
-            }
-            let prefix = st.base_cell >> st.m_vars;
-            let mut ev = bp.mul(*w);
-            for (b, &pb) in pt.iter().enumerate() {
-                ev = ev.mul(eq_lin_ext4(pb, z_full[b]));
-            }
-            for (b, &zb) in z_full.iter().enumerate().take(m_bits).skip(st.m_vars) {
-                let bit = (prefix >> (b - st.m_vars)) & 1;
-                ev = ev.mul(if bit == 1 { zb } else { Ext4::ONE.sub(zb) });
-            }
-            v_at_zeta = v_at_zeta.add(ev);
-        }
-    }
+            Ok(acc)
+        })
+        .collect();
+    let v_at_zeta = claim_evs?
+        .into_iter()
+        .fold(Ext10::ZERO, |acc, v| acc.add(v));
     if running != v_at_zeta.mul(prf.u_eval_at_zeta) {
         return Err("PublicWeight col sumcheck terminal check failed".into());
     }
 
-    tr.absorb_ext4(b"pubw_uez", prf.u_eval_at_zeta);
-    let gamma = tr.squeeze_ext4(b"pubw_gamma", true);
-    tr.absorb_ext4(b"pubw_uprz", prf.u_prox_at_zeta);
-    let th_ev = tr.squeeze_ext4(b"pubw_thev", true);
+    tr.absorb_ext10(b"pubw_uez", prf.u_eval_at_zeta);
+    let gammas = tr.squeeze_ext10_vec(b"pubw_gammas", sh.usable_rows, true);
+    tr.absorb_ext10(b"pubw_uprz", prf.u_prox_at_zeta);
+    let th_ev = tr.squeeze_ext10(b"pubw_thev", true);
 
-    let k_sched = canonical_ext4_k_schedule(sh.mc);
-    if prf.cascade_levels.len() != k_sched.len() {
-        return Err("PublicWeight cascade level count mismatch".into());
-    }
-    let tot_k: usize = k_sched.iter().sum();
-    let w_final = sh.w0 >> tot_k;
-    if prf.final_poly.len() != w_final {
-        return Err("PublicWeight final_poly len mismatch".into());
-    }
-
-    let mut lsc_running = prf.u_prox_at_zeta.add(th_ev.mul(prf.u_eval_at_zeta));
-    let mut ood_records = Vec::with_capacity(k_sched.len());
-    let mut round_alphas = Vec::with_capacity(k_sched.len());
-    let mut all_alphas = Vec::with_capacity(tot_k);
-
-    for (r, &kr) in k_sched.iter().enumerate() {
-        let cl = &prf.cascade_levels[r];
-        if cl.lockstep_sc.len() != kr {
-            return Err("PublicWeight lockstep_sc len mismatch".into());
-        }
-        tr.absorb_root(b"pubw_froot", &cl.root);
-        let z0 = squeeze_non_base_ext4_local(tr, b"pubw_z0");
-        let z1 = squeeze_non_base_ext4_local(tr, b"pubw_z1");
-        tr.absorb_ext4(b"pubw_o0", cl.ood_evals[0]);
-        tr.absorb_ext4(b"pubw_o1", cl.ood_evals[1]);
-        let t0 = tr.squeeze_ext4(b"pubw_t0", true);
-        let t1 = tr.squeeze_ext4(b"pubw_t1", true);
-        ood_records.push((all_alphas.len(), z0, t0, z1, t1));
-        lsc_running = lsc_running
-            .add(t0.mul(cl.ood_evals[0]))
-            .add(t1.mul(cl.ood_evals[1]));
-
-        let mut ar = Vec::with_capacity(kr);
-        for poly in &cl.lockstep_sc {
-            let p0 = poly[0];
-            let p1 = poly[0].add(poly[1]).add(poly[2]);
-            if p0.add(p1) != lsc_running {
-                return Err("PublicWeight lockstep sumcheck round failed".into());
-            }
-            tr.absorb_ext4_slice(b"pubw_lsc", poly);
-            let alpha = tr.squeeze_ext4(b"pubw_alpha", true);
-            ar.push(alpha);
-            all_alphas.push(alpha);
-            lsc_running = eval_poly_ext4(poly, alpha);
-        }
-        round_alphas.push(ar);
-    }
-
-    tr.absorb_ext4_slice(b"pubw_fpoly", &prf.final_poly);
-    let zf0 = squeeze_non_base_ext4_local(tr, b"pubw_fz0");
-    let zf1 = squeeze_non_base_ext4_local(tr, b"pubw_fz1");
-    tr.absorb_ext4(b"pubw_fo0", prf.final_ood_evals[0]);
-    tr.absorb_ext4(b"pubw_fo1", prf.final_ood_evals[1]);
-    if prf.final_ood_evals[0] != eval_poly_ext4(&prf.final_poly, zf0)
-        || prf.final_ood_evals[1] != eval_poly_ext4(&prf.final_poly, zf1)
-    {
-        return Err("PublicWeight final OOD mismatch".into());
-    }
-
-    let mut fin_weights = vec![Ext4::ZERO; w_final];
-    let eq_pref = eq_mle_ext4(&zeta[..tot_k], &all_alphas);
-    let eq_rem = build_eq_table_lsb_ext4(&zeta[tot_k..]);
-    for q in 0..w_final {
-        fin_weights[q] = fin_weights[q].add(eq_pref.mul(eq_rem[q]));
-    }
-    for &(a_off, z0, t0, z1, t1) in &ood_records {
-        for (z_ood, tau) in [(z0, t0), (z1, t1)] {
-            let mut z_pow = z_ood;
-            let mut pref = tau;
-            for &ab in &all_alphas[a_off..] {
-                pref = pref.mul(Ext4::ONE.sub(ab).add(ab.mul(z_pow)));
-                z_pow = z_pow.sq();
-            }
-            let mut cur = pref;
-            for fw in &mut fin_weights {
-                *fw = fw.add(cur);
-                cur = cur.mul(z_pow);
-            }
-        }
-    }
-    let want_lsc = fin_weights
-        .iter()
-        .zip(prf.final_poly.iter())
-        .fold(Ext4::ZERO, |acc, (&w, &f)| acc.add(w.mul(f)));
-    if lsc_running != want_lsc {
-        return Err("PublicWeight terminal lockstep check failed".into());
-    }
-
-    let q_indices = tr.squeeze_distinct_indices(b"pubw_queries", sh.n0, PUBLIC_WEIGHT_T_QUERIES);
-    if prf.s0_col_vals.len() != q_indices.len() * sh.usable_rows {
-        return Err("PublicWeight s0_col_vals count mismatch".into());
-    }
-    if prf.s0_col_vals.iter().any(|&v| v >= P_U32) {
-        return Err("non-canonical BabyBear element in PublicWeight s0_col_vals".into());
-    }
-    let leaf_hashes: Vec<[u8; 32]> = (0..q_indices.len())
-        .into_par_iter()
-        .map(|ui| {
-            let col = &prf.s0_col_vals[ui * sh.usable_rows..(ui + 1) * sh.usable_rows];
-            hash_pub_w_col_cshake(q_indices[ui], col)
-        })
-        .collect();
-    if !verify_merkle_multiproof_dom(
-        PUB_W_NODE_DOM,
-        &prf.s0_multiproof,
-        root,
-        sh.n0,
-        &q_indices,
-        &leaf_hashes,
-    ) {
-        return Err("PublicWeight Stage-0 Merkle multiproof failed".into());
-    }
-
-    let eq_row = build_eq_table_lsb_ext4(&r_row);
+    let eq_row = build_eq_table_lsb_ext10(&r_row);
     let mut w_row = Vec::with_capacity(sh.usable_rows);
-    let mut gp = Ext4::ONE;
-    for &eq_rv in eq_row.iter().take(sh.usable_rows) {
-        w_row.push(gp.add(th_ev.mul(eq_rv)));
-        gp = gp.mul(gamma);
+    for (r, &eq_rv) in eq_row.iter().enumerate().take(sh.usable_rows) {
+        w_row.push(gammas[r].add(th_ev.mul(eq_rv)));
     }
+    let f0_at_zeta = prf.u_prox_at_zeta.add(th_ev.mul(prf.u_eval_at_zeta));
 
-    let mut prev_vals: Vec<Ext4> = (0..q_indices.len())
-        .into_par_iter()
-        .map(|ui| {
-            let col = &prf.s0_col_vals[ui * sh.usable_rows..(ui + 1) * sh.usable_rows];
-            let mut acc = [0u128; 4];
-            for (i, (&w, &v)) in w_row.iter().zip(col.iter()).enumerate() {
-                let vv = v as u128;
-                acc[0] += vv * (w.0[0] as u128);
-                acc[1] += vv * (w.0[1] as u128);
-                acc[2] += vv * (w.0[2] as u128);
-                acc[3] += vv * (w.0[3] as u128);
-                if (i & 31) == 31 {
-                    for l in &mut acc {
-                        *l %= P as u128;
-                    }
-                }
+    verify_progressive_whir_cascade(
+        f0_at_zeta,
+        &zeta,
+        &PUBLIC_WEIGHT_WHIR_STAGES,
+        ProgressiveCascadeDomains {
+            leaf_dom: PUB_W_FOLD_LEAF_DOM_50,
+            node_dom: PUB_W_FOLD_NODE_DOM_50,
+        },
+        &prf.cascade_levels,
+        &prf.final_poly,
+        |s0_cols, tr_cb| {
+            if prf.s0_col_vals.len() != s0_cols.len() * sh.usable_rows {
+                return Err("PublicWeight s0_col_vals count mismatch".into());
             }
-            Ext4([
-                (acc[0] % (P as u128)) as u32,
-                (acc[1] % (P as u128)) as u32,
-                (acc[2] % (P as u128)) as u32,
-                (acc[3] % (P as u128)) as u32,
-            ])
-        })
-        .collect();
-
-    let mut cur_level = CosetLevelExt4::new(sh.n0.trailing_zeros() as usize);
-    let mut cur_pts = q_indices;
-    for (r, &kr) in k_sched.iter().enumerate() {
-        let cl = &prf.cascade_levels[r];
-        let b_len = 1usize << kr;
-        let n_fibers = cur_level.n_pts >> kr;
-        let mask_f = n_fibers - 1;
-        let shift_sub = cur_level.log_n - kr;
-        let mut uniq_f = BTreeSet::new();
-        let mut locs = Vec::with_capacity(cur_pts.len());
-        for &p_idx in &cur_pts {
-            uniq_f.insert(p_idx & mask_f);
-            locs.push((p_idx & mask_f, p_idx >> shift_sub));
-        }
-        let uniq_fibers: Vec<usize> = uniq_f.into_iter().collect();
-        if cl.opened_fibers.len() != uniq_fibers.len() * b_len {
-            return Err("PublicWeight opened_fibers len mismatch".into());
-        }
-        let f_hashes: Vec<[u8; 32]> = (0..uniq_fibers.len())
-            .into_par_iter()
-            .map(|ui| {
-                let fv = &cl.opened_fibers[ui * b_len..(ui + 1) * b_len];
-                hash_pub_w_fiber_cshake(r, uniq_fibers[ui], fv)
-            })
-            .collect();
-        if !verify_merkle_multiproof_dom(
-            PUB_W_NODE_DOM,
-            &cl.multiproof,
-            &cl.root,
-            n_fibers,
-            &uniq_fibers,
-            &f_hashes,
-        ) {
-            return Err("PublicWeight cascade Merkle multiproof failed".into());
-        }
-        let pos_map: BTreeMap<usize, usize> = uniq_fibers
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, f)| (f, i))
-            .collect();
-        for (i, &(f_idx, sub_pos)) in locs.iter().enumerate() {
-            let ui = pos_map[&f_idx];
-            if cl.opened_fibers[ui * b_len + sub_pos] != prev_vals[i] {
-                return Err("PublicWeight cascade fiber consistency failed".into());
+            if prf.s0_col_vals.iter().any(|&v| v >= P_U32) {
+                return Err("non-canonical BabyBear element in PublicWeight s0_col_vals".into());
             }
-        }
-        let b_inv = binv(b_len as u32).unwrap();
-        let (_, zeta_r) = cur_level.fiber_base_and_zeta(kr, 0);
-        let zeta_inv = bpow(zeta_r, (b_len - 1) as u64);
-        let mut z_inv_pows = Vec::with_capacity((b_len / 2).max(1));
-        let mut cz = 1u32;
-        for _ in 0..(b_len / 2).max(1) {
-            z_inv_pows.push(cz);
-            cz = bmul(cz, zeta_inv);
-        }
-        let eq_alpha = build_eq_table_lsb_ext4(&round_alphas[r]);
-        prev_vals = (0..uniq_fibers.len())
-            .into_par_iter()
-            .map(|ui| {
-                let x0 = cur_level.fiber_base_and_zeta(kr, uniq_fibers[ui]).0;
-                let x0_inv = binv(x0).unwrap();
-                let fv = &cl.opened_fibers[ui * b_len..(ui + 1) * b_len];
-                let mut buf = fv.to_vec();
-                for i in 0..b_len {
-                    let rev = i.reverse_bits() >> (usize::BITS - (kr as u32));
-                    if i < rev {
-                        buf.swap(i, rev);
-                    }
-                }
-                let mut len = 2usize;
-                while len <= b_len {
-                    let half = len / 2;
-                    let step = b_len / len;
-                    for st in (0..b_len).step_by(len) {
-                        for j in 0..half {
-                            let u = buf[st + j];
-                            let v = buf[st + j + half].scale_bb(z_inv_pows[j * step]);
-                            buf[st + j] = u.add(v);
-                            buf[st + j + half] = u.sub(v);
-                        }
-                    }
-                    len <<= 1;
-                }
-                let mut acc = Ext4::ZERO;
-                let mut sc = b_inv;
-                for b in 0..b_len {
-                    acc = acc.add(eq_alpha[b].mul(buf[b].scale_bb(sc)));
-                    sc = bmul(sc, x0_inv);
-                }
-                acc
-            })
-            .collect();
-        cur_pts = uniq_fibers;
-        cur_level = cur_level.fold(kr);
-    }
+            let mut pk = Vec::new();
+            pack_bb_31b(&prf.s0_col_vals, &mut pk);
+            tr_cb.absorb_bytes(b"pubw_s0_cols", &pk);
 
-    for (i, &p_idx) in cur_pts.iter().enumerate() {
-        let y = cur_level.point(p_idx);
-        let mut acc = Ext4::ZERO;
-        for &c in prf.final_poly.iter().rev() {
-            acc = acc.scale_bb(y).add(c);
-        }
-        if prev_vals[i] != acc {
-            return Err("PublicWeight final_poly point evaluation mismatch".into());
-        }
-    }
-    Ok(())
-}
-
-// ================================================================================================
-// §4. Rayon-Parallel `D1b` Range & Tuple-LUT Provers + Parallel `GMaskExt4` `EinSumcheck`
-// ================================================================================================
-
-struct D1bFracLabels<'a> {
-    absorb_root: &'a [u8],
-    eta: &'a [u8],
-    c: [&'a [u8]; 4],
-    ch: &'a [u8],
-    pq: [&'a [u8]; 4],
-    rbit: &'a [u8],
-}
-
-fn run_d1b_fraction_tree_par(
-    p0: Vec<Ext4>,
-    q0: Vec<Ext4>,
-    m_wit: usize,
-    labels: &D1bFracLabels<'_>,
-    tr: &mut CShakeTranscript,
-) -> (Ext4, Vec<D1bLayerProof>, Vec<Ext4>) {
-    let D1bFracLabels {
-        absorb_root: absorb_root_lbl,
-        eta: eta_lbl,
-        c: c_lbls,
-        ch: ch_lbl,
-        pq: pq_lbls,
-        rbit: rbit_lbl,
-    } = *labels;
-    let mut p_layers = Vec::with_capacity(m_wit + 2);
-    let mut q_layers = Vec::with_capacity(m_wit + 2);
-    p_layers.push(p0);
-    q_layers.push(q0);
-
-    for _ in 0..=m_wit {
-        let prev_p = p_layers.last().unwrap();
-        let prev_q = q_layers.last().unwrap();
-        let next_len = prev_p.len() / 2;
-        let (np, nq): (Vec<Ext4>, Vec<Ext4>) = if next_len >= 1024 {
-            (0..next_len)
+            let leaf_hashes: Vec<Digest400> = (0..s0_cols.len())
                 .into_par_iter()
-                .map(|i| {
-                    let (pl, pr) = (prev_p[2 * i], prev_p[2 * i + 1]);
-                    let (ql, qr) = (prev_q[2 * i], prev_q[2 * i + 1]);
-                    (pl.mul(qr).add(pr.mul(ql)), ql.mul(qr))
+                .map(|ui| {
+                    let col = &prf.s0_col_vals[ui * sh.usable_rows..(ui + 1) * sh.usable_rows];
+                    hash_pub_w_col_cshake50(s0_cols[ui], col)
                 })
-                .unzip()
-        } else {
-            (0..next_len)
-                .map(|i| {
-                    let (pl, pr) = (prev_p[2 * i], prev_p[2 * i + 1]);
-                    let (ql, qr) = (prev_q[2 * i], prev_q[2 * i + 1]);
-                    (pl.mul(qr).add(pr.mul(ql)), ql.mul(qr))
-                })
-                .unzip()
-        };
-        p_layers.push(np);
-        q_layers.push(nq);
-    }
-
-    let root_q = q_layers.last().unwrap()[0];
-    tr.absorb_ext4(absorb_root_lbl, root_q);
-
-    let mut cur_pt: Vec<Ext4> = Vec::new();
-    let mut layer_proofs = Vec::with_capacity(m_wit + 1);
-    let two = Ext4::from_bb(2);
-
-    for step in 0..=m_wit {
-        let child_lvl = m_wit - step;
-        let child_p = &p_layers[child_lvl];
-        let child_q = &q_layers[child_lvl];
-        let eta = tr.squeeze_ext4(eta_lbl, true);
-        let half = 1usize << step;
-
-        let (mut pl_cur, mut pr_cur): (Vec<Ext4>, Vec<Ext4>) = if half >= 2048 {
-            (0..half)
-                .into_par_iter()
-                .map(|i| (child_p[2 * i], child_p[2 * i + 1]))
-                .unzip()
-        } else {
-            (0..half)
-                .map(|i| (child_p[2 * i], child_p[2 * i + 1]))
-                .unzip()
-        };
-        let (mut ql_cur, mut qr_cur): (Vec<Ext4>, Vec<Ext4>) = if half >= 2048 {
-            (0..half)
-                .into_par_iter()
-                .map(|i| (child_q[2 * i], child_q[2 * i + 1]))
-                .unzip()
-        } else {
-            (0..half)
-                .map(|i| (child_q[2 * i], child_q[2 * i + 1]))
-                .unzip()
-        };
-        let mut eq_cur = build_eq_table_lsb_ext4(&cur_pt);
-
-        let mut rounds = Vec::with_capacity(step);
-        let mut sum_chals = Vec::with_capacity(step);
-        for _ in 0..step {
-            let h2 = eq_cur.len() / 2;
-            let eval_idx = |idx: usize| -> [Ext4; 4] {
-                let (e0, e1) = (eq_cur[2 * idx], eq_cur[2 * idx + 1]);
-                let de = e1.sub(e0);
-                let e2 = e0.add(two.mul(de));
-                let (pl0, pl1) = (pl_cur[2 * idx], pl_cur[2 * idx + 1]);
-                let dpl = pl1.sub(pl0);
-                let pl2 = pl0.add(two.mul(dpl));
-                let (pr0, pr1) = (pr_cur[2 * idx], pr_cur[2 * idx + 1]);
-                let dpr = pr1.sub(pr0);
-                let pr2 = pr0.add(two.mul(dpr));
-                let (ql0, ql1) = (ql_cur[2 * idx], ql_cur[2 * idx + 1]);
-                let dql = ql1.sub(ql0);
-                let ql2 = ql0.add(two.mul(dql));
-                let (qr0, qr1) = (qr_cur[2 * idx], qr_cur[2 * idx + 1]);
-                let dqr = qr1.sub(qr0);
-                let qr2 = qr0.add(two.mul(dqr));
-
-                [
-                    e0.mul(pl0.mul(qr0).add(pr0.mul(ql0)).add(eta.mul(ql0.mul(qr0)))),
-                    e1.mul(pl1.mul(qr1).add(pr1.mul(ql1)).add(eta.mul(ql1.mul(qr1)))),
-                    e2.mul(pl2.mul(qr2).add(pr2.mul(ql2)).add(eta.mul(ql2.mul(qr2)))),
-                    de.mul(dpl.mul(dqr).add(dpr.mul(dql)).add(eta.mul(dql.mul(dqr)))),
-                ]
-            };
-            let [p0_acc, p1_acc, p2_acc, pinf_acc] = if h2 >= 2048 {
-                (0..h2).into_par_iter().map(eval_idx).reduce(
-                    || [Ext4::ZERO; 4],
-                    |a, b| {
-                        [
-                            a[0].add(b[0]),
-                            a[1].add(b[1]),
-                            a[2].add(b[2]),
-                            a[3].add(b[3]),
-                        ]
-                    },
+                .collect();
+            let int_h = prf
+                .s0_multiproof
+                .verify_counted(
+                    PUB_W_S0_NODE_DOM_50,
+                    &PUB_WEIGHT_TREE_NONCE,
+                    root,
+                    sh.n0,
+                    s0_cols,
+                    &leaf_hashes,
                 )
-            } else {
-                let mut acc = [Ext4::ZERO; 4];
-                for idx in 0..h2 {
-                    let x = eval_idx(idx);
-                    for k in 0..4 {
-                        acc[k] = acc[k].add(x[k]);
-                    }
-                }
-                acc
-            };
-            let msg = CubicExt4RoundMsg {
-                p0: p0_acc,
-                p1: p1_acc,
-                p2: p2_acc,
-                p_inf: pinf_acc,
-            };
-            tr.absorb_ext4(c_lbls[0], msg.p0);
-            tr.absorb_ext4(c_lbls[1], msg.p1);
-            tr.absorb_ext4(c_lbls[2], msg.p2);
-            tr.absorb_ext4(c_lbls[3], msg.p_inf);
-            rounds.push(msg);
-            let ch = tr.squeeze_ext4(ch_lbl, true);
-            sum_chals.push(ch);
+                .ok_or_else(|| "PublicWeight Stage-0 Merkle multiproof failed".to_string())?;
 
-            if h2 >= 4096 {
-                let fold_par = |v: &[Ext4]| -> Vec<Ext4> {
-                    (0..h2)
-                        .into_par_iter()
-                        .map(|i| v[2 * i].add(ch.mul(v[2 * i + 1].sub(v[2 * i]))))
-                        .collect()
-                };
-                eq_cur = fold_par(&eq_cur);
-                pl_cur = fold_par(&pl_cur);
-                pr_cur = fold_par(&pr_cur);
-                ql_cur = fold_par(&ql_cur);
-                qr_cur = fold_par(&qr_cur);
-            } else {
-                eq_cur = fold_ext4(&eq_cur, ch);
-                pl_cur = fold_ext4(&pl_cur, ch);
-                pr_cur = fold_ext4(&pr_cur, ch);
-                ql_cur = fold_ext4(&ql_cur, ch);
-                qr_cur = fold_ext4(&qr_cur, ch);
-            }
-        }
-
-        let (p_lo, p_hi, q_lo, q_hi) = (pl_cur[0], pr_cur[0], ql_cur[0], qr_cur[0]);
-        tr.absorb_ext4(pq_lbls[0], p_lo);
-        tr.absorb_ext4(pq_lbls[1], p_hi);
-        tr.absorb_ext4(pq_lbls[2], q_lo);
-        tr.absorb_ext4(pq_lbls[3], q_hi);
-        let r_bit = tr.squeeze_ext4(rbit_lbl, true);
-        let mut next_pt = Vec::with_capacity(step + 1);
-        next_pt.push(r_bit);
-        next_pt.extend_from_slice(&sum_chals);
-        cur_pt = next_pt;
-        layer_proofs.push(D1bLayerProof {
-            rounds,
-            p_lo,
-            p_hi,
-            q_lo,
-            q_hi,
-        });
-    }
-    (root_q, layer_proofs, cur_pt)
-}
-
-/// Parallel `prove_d1b_range_ext4` producing a standard `D1bRangeExt4Proof` verified by `gruen_ext4::verify_d1b_range_ext4`!
-pub fn prove_d1b_range_par_ext4(
-    rem_table: &[u32],
-    mult_table: &[u32],
-    m_wit: usize,
-    m_tab: usize,
-    tr: &mut CShakeTranscript,
-) -> (D1bRangeExt4Proof, Vec<Ext4>) {
-    let n_wit = 1usize << m_wit;
-    let n_tab = 1usize << m_tab;
-    assert_eq!(rem_table.len(), n_wit);
-    assert_eq!(mult_table.len(), n_tab);
-    let alpha = tr.squeeze_ext4(b"d1b_alpha", true);
-
-    let mut p0 = vec![Ext4::ZERO; n_wit * 2];
-    let mut q0 = vec![Ext4::ZERO; n_wit * 2];
-    p0[..n_wit]
-        .par_iter_mut()
-        .zip(q0[..n_wit].par_iter_mut())
-        .enumerate()
-        .for_each(|(x, (pd, qd))| {
-            *pd = Ext4::ONE;
-            *qd = alpha.sub(Ext4::from_bb(rem_table[x] % P_U32));
-        });
-    let mask_tab = n_tab - 1;
-    p0[n_wit..]
-        .par_iter_mut()
-        .zip(q0[n_wit..].par_iter_mut())
-        .enumerate()
-        .for_each(|(x, (pd, qd))| {
-            if x < n_tab {
-                let m_bb = mult_table[x] % P_U32;
-                *pd = Ext4::from_bb(if m_bb == 0 { 0 } else { P_U32 - m_bb });
-            } else {
-                *pd = Ext4::ZERO;
-            }
-            *qd = alpha.sub(Ext4::from_bb((x & mask_tab) as u32));
-        });
-
-    let (root_q, layers, cur_pt) = run_d1b_fraction_tree_par(
-        p0,
-        q0,
-        m_wit,
-        &D1bFracLabels {
-            absorb_root: b"d1b_root_q",
-            eta: b"d1b_eta",
-            c: [b"d1b_c0", b"d1b_c1", b"d1b_c2", b"d1b_cinf"],
-            ch: b"d1b_ch",
-            pq: [b"d1b_plo", b"d1b_phi", b"d1b_qlo", b"d1b_qhi"],
-            rbit: b"d1b_rbit",
+            let evals: Vec<Ext10> = (0..s0_cols.len())
+                .into_par_iter()
+                .map(|ui| {
+                    let col = &prf.s0_col_vals[ui * sh.usable_rows..(ui + 1) * sh.usable_rows];
+                    dot_ext10_bb(&w_row, col)
+                })
+                .collect();
+            let map: BTreeMap<usize, Ext10> = s0_cols.iter().copied().zip(evals).collect();
+            Ok((map, s0_cols.len() + int_h))
         },
         tr,
-    );
-    let z_leaf = cur_pt[..m_wit].to_vec();
-    let rem_leaf_eval = mle_eval_bb_at_ext4(rem_table, &z_leaf);
-    let mult_leaf_eval = mle_eval_bb_at_ext4(mult_table, &z_leaf[..m_tab]);
-    tr.absorb_ext4(b"d1b_rem_eval", rem_leaf_eval);
-    tr.absorb_ext4(b"d1b_mult_eval", mult_leaf_eval);
-    (
-        D1bRangeExt4Proof {
-            m_wit,
-            m_tab,
-            root_q,
-            layers,
-            rem_leaf_eval,
-            mult_leaf_eval,
-        },
-        z_leaf,
     )
-}
-
-/// Multi-column `Ext4`-RLC `D1b` public-table lookup proof (`Q = alpha - sum_j beta^j * col_j`).
-pub fn prove_d1b_tuple_public_table_par_ext4(
-    wit_cols: &[&[u32]],
-    pub_cols: &[&[u32]],
-    mult_table: &[u32],
-    tr: &mut CShakeTranscript,
-) -> (D1bRangeExt4Proof, Ext4, Vec<Ext4>) {
-    assert!(!wit_cols.is_empty() && wit_cols.len() == pub_cols.len());
-    let n_wit = wit_cols[0].len();
-    let n_tab = pub_cols[0].len();
-    assert!(n_wit.is_power_of_two() && n_tab.is_power_of_two() && mult_table.len() == n_tab);
-    let m_wit = n_wit.trailing_zeros() as usize;
-    let m_tab = n_tab.trailing_zeros() as usize;
-    assert!(m_tab <= m_wit);
-
-    let tup_beta = tr.squeeze_ext4(b"d1b_tup_beta", true);
-    let alpha = tr.squeeze_ext4(b"d1b_tup_alpha", true);
-    let mut b_pows = Vec::with_capacity(wit_cols.len());
-    let mut bp = Ext4::ONE;
-    for _ in 0..wit_cols.len() {
-        b_pows.push(bp);
-        bp = bp.mul(tup_beta);
-    }
-
-    let mut p0 = vec![Ext4::ZERO; n_wit * 2];
-    let mut q0 = vec![Ext4::ZERO; n_wit * 2];
-    p0[..n_wit]
-        .par_iter_mut()
-        .zip(q0[..n_wit].par_iter_mut())
-        .enumerate()
-        .for_each(|(x, (pd, qd))| {
-            *pd = Ext4::ONE;
-            let mut acc = Ext4::from_bb(wit_cols[0][x]);
-            for j in 1..wit_cols.len() {
-                acc = acc.add(b_pows[j].scale_bb(wit_cols[j][x]));
-            }
-            *qd = alpha.sub(acc);
-        });
-    let mask_tab = n_tab - 1;
-    p0[n_wit..]
-        .par_iter_mut()
-        .zip(q0[n_wit..].par_iter_mut())
-        .enumerate()
-        .for_each(|(x, (pd, qd))| {
-            if x < n_tab {
-                let m_bb = mult_table[x] % P_U32;
-                *pd = Ext4::from_bb(if m_bb == 0 { 0 } else { P_U32 - m_bb });
-            } else {
-                *pd = Ext4::ZERO;
-            }
-            let xm = x & mask_tab;
-            let mut acc = Ext4::from_bb(pub_cols[0][xm]);
-            for j in 1..pub_cols.len() {
-                acc = acc.add(b_pows[j].scale_bb(pub_cols[j][xm]));
-            }
-            *qd = alpha.sub(acc);
-        });
-
-    let (root_q, layers, cur_pt) = run_d1b_fraction_tree_par(
-        p0,
-        q0,
-        m_wit,
-        &D1bFracLabels {
-            absorb_root: b"d1b_tup_rq",
-            eta: b"d1b_tup_eta",
-            c: [b"d1b_tc0", b"d1b_tc1", b"d1b_tc2", b"d1b_tcinf"],
-            ch: b"d1b_tch",
-            pq: [b"d1b_tplo", b"d1b_tphi", b"d1b_tqlo", b"d1b_tqhi"],
-            rbit: b"d1b_trbit",
-        },
-        tr,
-    );
-    let z_leaf = cur_pt[..m_wit].to_vec();
-    let mut wit_ev = Ext4::ZERO;
-    for (j, col) in wit_cols.iter().enumerate() {
-        wit_ev = wit_ev.add(b_pows[j].mul(mle_eval_bb_at_ext4(col, &z_leaf)));
-    }
-    let mult_ev = mle_eval_bb_at_ext4(mult_table, &z_leaf[..m_tab]);
-    tr.absorb_ext4(b"d1b_tup_wev", wit_ev);
-    tr.absorb_ext4(b"d1b_tup_mev", mult_ev);
-
-    (
-        D1bRangeExt4Proof {
-            m_wit,
-            m_tab,
-            root_q,
-            layers,
-            rem_leaf_eval: wit_ev,
-            mult_leaf_eval: mult_ev,
-        },
-        tup_beta,
-        z_leaf,
-    )
-}
-
-pub fn verify_d1b_tuple_public_table_ext4(
-    pub_cols: &[&[u32]],
-    proof: &D1bRangeExt4Proof,
-    tr: &mut CShakeTranscript,
-) -> Result<(Ext4, Vec<Ext4>), String> {
-    if proof.m_tab > proof.m_wit || proof.m_wit > 24 {
-        return Err("D1b tuple invalid m_tab / m_wit bounds".into());
-    }
-    let tab_len = 1usize
-        .checked_shl(proof.m_tab as u32)
-        .ok_or_else(|| "D1b tuple m_tab shift overflow".to_string())?;
-    if pub_cols.is_empty()
-        || pub_cols
-            .iter()
-            .any(|col| col.len() != tab_len || col.iter().any(|&v| v >= P_U32))
-    {
-        return Err("tuple public table size or canonicality mismatch".into());
-    }
-    if proof.root_q.is_zero() || proof.layers.len() != proof.m_wit + 1 {
-        return Err("D1b tuple root_q == 0 or layer count mismatch".into());
-    }
-    let tup_beta = tr.squeeze_ext4(b"d1b_tup_beta", true);
-    let alpha = tr.squeeze_ext4(b"d1b_tup_alpha", true);
-    tr.absorb_ext4(b"d1b_tup_rq", proof.root_q);
-
-    let mut cur_pt: Vec<Ext4> = Vec::new();
-    let mut cur_p = Ext4::ZERO;
-    let mut cur_q = proof.root_q;
-
-    for (step, lyr) in proof.layers.iter().enumerate() {
-        if lyr.rounds.len() != step {
-            return Err("D1b tuple round count mismatch".into());
-        }
-        let eta = tr.squeeze_ext4(b"d1b_tup_eta", true);
-        let mut sigma = cur_p.add(eta.mul(cur_q));
-        let mut sum_chals = Vec::with_capacity(step);
-        for msg in &lyr.rounds {
-            if msg.p0.add(msg.p1) != sigma {
-                return Err("D1b tuple sumcheck failed".into());
-            }
-            tr.absorb_ext4(b"d1b_tc0", msg.p0);
-            tr.absorb_ext4(b"d1b_tc1", msg.p1);
-            tr.absorb_ext4(b"d1b_tc2", msg.p2);
-            tr.absorb_ext4(b"d1b_tcinf", msg.p_inf);
-            let ch = tr.squeeze_ext4(b"d1b_tch", true);
-            sum_chals.push(ch);
-            sigma = eval_cubic_zero_one_two_inf_ext4(msg.p0, msg.p1, msg.p2, msg.p_inf, ch);
-        }
-        tr.absorb_ext4(b"d1b_tplo", lyr.p_lo);
-        tr.absorb_ext4(b"d1b_tphi", lyr.p_hi);
-        tr.absorb_ext4(b"d1b_tqlo", lyr.q_lo);
-        tr.absorb_ext4(b"d1b_tqhi", lyr.q_hi);
-        let eq_ev = eq_mle_ext4(&cur_pt, &sum_chals);
-        let num_v = lyr.p_lo.mul(lyr.q_hi).add(lyr.p_hi.mul(lyr.q_lo));
-        let den_v = lyr.q_lo.mul(lyr.q_hi);
-        if sigma != eq_ev.mul(num_v.add(eta.mul(den_v))) {
-            return Err("D1b tuple terminal layer check failed".into());
-        }
-        let r_bit = tr.squeeze_ext4(b"d1b_trbit", true);
-        cur_p = lyr.p_lo.add(r_bit.mul(lyr.p_hi.sub(lyr.p_lo)));
-        cur_q = lyr.q_lo.add(r_bit.mul(lyr.q_hi.sub(lyr.q_lo)));
-        let mut next_pt = Vec::with_capacity(step + 1);
-        next_pt.push(r_bit);
-        next_pt.extend_from_slice(&sum_chals);
-        cur_pt = next_pt;
-    }
-
-    tr.absorb_ext4(b"d1b_tup_wev", proof.rem_leaf_eval);
-    tr.absorb_ext4(b"d1b_tup_mev", proof.mult_leaf_eval);
-
-    let z_leaf = &cur_pt[..proof.m_wit];
-    let z_side = cur_pt[proof.m_wit];
-    let mut sub_zero = Ext4::ONE;
-    for &zb in &z_leaf[proof.m_tab..] {
-        sub_zero = sub_zero.mul(Ext4::ONE.sub(zb));
-    }
-    let p_tab = sub_zero.mul(proof.mult_leaf_eval).neg();
-    let eq_tab = build_eq_table_lsb_ext4(&z_leaf[..proof.m_tab]);
-    let mut bp = Ext4::ONE;
-    let mut pub_ev = Ext4::ZERO;
-    for col in pub_cols {
-        let mut ce = Ext4::ZERO;
-        for (&v, &e) in col.iter().zip(eq_tab.iter()) {
-            ce = ce.add(e.scale_bb(v));
-        }
-        pub_ev = pub_ev.add(bp.mul(ce));
-        bp = bp.mul(tup_beta);
-    }
-    let q_tab = alpha.sub(pub_ev);
-    let q_wit = alpha.sub(proof.rem_leaf_eval);
-
-    let exp_p = eq_lin_ext4(z_side, Ext4::ZERO).add(eq_lin_ext4(z_side, Ext4::ONE).mul(p_tab));
-    let exp_q = eq_lin_ext4(z_side, Ext4::ZERO)
-        .mul(q_wit)
-        .add(eq_lin_ext4(z_side, Ext4::ONE).mul(q_tab));
-    if cur_p != exp_p || cur_q != exp_q {
-        return Err("D1b tuple leaf consistency check failed".into());
-    }
-    Ok((tup_beta, z_leaf.to_vec()))
-}
-
-#[inline]
-fn cubic_monomial_from_012inf(p0: Ext4, p1: Ext4, p2: Ext4, p_inf: Ext4) -> [Ext4; 4] {
-    let six_c3 = p_inf.scale_bb(6);
-    let two_p1 = p1.add(p1);
-    let c2 = p2.sub(two_p1).add(p0).sub(six_c3).scale_bb(INV2_BB);
-    let c1 = p1.sub(p0).sub(c2).sub(p_inf);
-    [p0, c1, c2, p_inf]
-}
-
-/// Rayon-parallel `prove_gmask_einsum_ext4` producing a standard `BlindedEinSumExt4Proof` verified by
-/// `whir_ext4::verify_gmask_einsum_ext4`!
-#[allow(clippy::too_many_arguments)]
-pub fn prove_gmask_einsum_par_ext4(
-    left_tab: &[Ext4],
-    right_tab: &[Ext4],
-    mu_s: usize,
-    kappa: usize,
-    z_s: &[Ext4],
-    gmask: &GMaskExt4,
-    spec_name: &str,
-    tr: &mut CShakeTranscript,
-) -> (BlindedEinSumExt4Proof, Ext4, Vec<Ext4>, Ext4, Ext4, Ext4) {
-    let m = mu_s + kappa;
-    assert_eq!(left_tab.len(), 1usize << m);
-    assert_eq!(right_tab.len(), 1usize << m);
-    assert_eq!(z_s.len(), mu_s);
-
-    let gmask_sum = gmask.hypercube_sum(spec_name);
-    tr.absorb_ext4(b"gm_es_gsum", gmask_sum);
-    tr.absorb_ext4_slice(b"gm_es_zs", z_s);
-    let rho = tr.squeeze_ext4(b"gm_es_rho", true);
-
-    let suf_tables = build_eq_suffix_tables_ext4(z_s);
-    let mut l_cur = left_tab.to_vec();
-    let mut r_cur = right_tab.to_vec();
-    let mut rounds = Vec::with_capacity(m);
-    let mut challenges = Vec::with_capacity(m);
-    let mut prefix_eq = Ext4::ONE;
-
-    for u in 0..mu_s {
-        let suf = &suf_tables[mu_s - 1 - u];
-        let rem_h_pairs = suf.len();
-        let nk = 1usize << kappa;
-        let stride_p = rem_h_pairs * 2;
-        let eval_q = |q: usize| -> [Ext4; 4] {
-            let mut acc = [Ext4::ZERO; 4];
-            let q_base = q * stride_p;
-            for (h_rem, &w) in suf.iter().enumerate() {
-                let idx0 = q_base + 2 * h_rem;
-                let (a0, a1) = (l_cur[idx0], l_cur[idx0 + 1]);
-                let (b0, b1) = (r_cur[idx0], r_cur[idx0 + 1]);
-                let da = a1.sub(a0);
-                let db = b1.sub(b0);
-                let a2 = a1.add(da);
-                let b2 = b1.add(db);
-                acc[0] = acc[0].add(w.mul(a0.mul(b0)));
-                acc[1] = acc[1].add(w.mul(a1.mul(b1)));
-                acc[2] = acc[2].add(w.mul(a2.mul(b2)));
-                acc[3] = acc[3].add(w.mul(da.mul(db)));
-            }
-            acc
-        };
-        let [q0, q1, q2, q_inf] = if nk * rem_h_pairs >= 2048 && nk >= 4 {
-            (0..nk).into_par_iter().map(eval_q).reduce(
-                || [Ext4::ZERO; 4],
-                |a, b| {
-                    [
-                        a[0].add(b[0]),
-                        a[1].add(b[1]),
-                        a[2].add(b[2]),
-                        a[3].add(b[3]),
-                    ]
-                },
-            )
-        } else {
-            let mut acc = [Ext4::ZERO; 4];
-            for q in 0..nk {
-                let x = eval_q(q);
-                for k in 0..4 {
-                    acc[k] = acc[k].add(x[k]);
-                }
-            }
-            acc
-        };
-
-        let zu = z_s[u];
-        let eq0 = prefix_eq.mul(Ext4::ONE.sub(zu));
-        let eq1 = prefix_eq.mul(zu);
-        let eq2 = prefix_eq.mul(zu.scale_bb(3).sub(Ext4::ONE));
-        let eq_slope = prefix_eq.mul(zu.add(zu).sub(Ext4::ONE));
-        let unmasked =
-            cubic_monomial_from_012inf(eq0.mul(q0), eq1.mul(q1), eq2.mul(q2), eq_slope.mul(q_inf));
-        let bv = gmask.blind_round_poly(spec_name, u, &challenges, rho, &unmasked);
-        let blinded = [bv[0], bv[1], bv[2], bv[3]];
-        tr.absorb_ext4_slice(b"gm_es_rd", &blinded);
-        let ch = tr.squeeze_ext4(b"gm_es_ch", true);
-        rounds.push(blinded);
-        challenges.push(ch);
-        if l_cur.len() >= 8192 {
-            let half = l_cur.len() / 2;
-            l_cur = (0..half)
-                .into_par_iter()
-                .map(|i| l_cur[2 * i].add(ch.mul(l_cur[2 * i + 1].sub(l_cur[2 * i]))))
-                .collect();
-            r_cur = (0..half)
-                .into_par_iter()
-                .map(|i| r_cur[2 * i].add(ch.mul(r_cur[2 * i + 1].sub(r_cur[2 * i]))))
-                .collect();
-        } else {
-            l_cur = fold_ext4(&l_cur, ch);
-            r_cur = fold_ext4(&r_cur, ch);
-        }
-        prefix_eq = prefix_eq.mul(eq_lin_ext4(zu, ch));
-    }
-
-    for v in 0..kappa {
-        let half = l_cur.len() / 2;
-        let eval_k = |idx: usize| -> [Ext4; 3] {
-            let (a0, a1) = (l_cur[2 * idx], l_cur[2 * idx + 1]);
-            let (b0, b1) = (r_cur[2 * idx], r_cur[2 * idx + 1]);
-            let da = a1.sub(a0);
-            let db = b1.sub(b0);
-            [a0.mul(b0), a0.mul(db).add(da.mul(b0)), da.mul(db)]
-        };
-        let [c0, c1, c2] = if half >= 2048 {
-            (0..half).into_par_iter().map(eval_k).reduce(
-                || [Ext4::ZERO; 3],
-                |a, b| [a[0].add(b[0]), a[1].add(b[1]), a[2].add(b[2])],
-            )
-        } else {
-            let mut acc = [Ext4::ZERO; 3];
-            for idx in 0..half {
-                let x = eval_k(idx);
-                for k in 0..3 {
-                    acc[k] = acc[k].add(x[k]);
-                }
-            }
-            acc
-        };
-        let unmasked = [
-            prefix_eq.mul(c0),
-            prefix_eq.mul(c1),
-            prefix_eq.mul(c2),
-            Ext4::ZERO,
-        ];
-        let bv = gmask.blind_round_poly(spec_name, mu_s + v, &challenges, rho, &unmasked);
-        let blinded = [bv[0], bv[1], bv[2], bv[3]];
-        tr.absorb_ext4_slice(b"gm_es_rd", &blinded);
-        let ch = tr.squeeze_ext4(b"gm_es_ch", true);
-        rounds.push(blinded);
-        challenges.push(ch);
-        if half >= 4096 {
-            l_cur = (0..half)
-                .into_par_iter()
-                .map(|i| l_cur[2 * i].add(ch.mul(l_cur[2 * i + 1].sub(l_cur[2 * i]))))
-                .collect();
-            r_cur = (0..half)
-                .into_par_iter()
-                .map(|i| r_cur[2 * i].add(ch.mul(r_cur[2 * i + 1].sub(r_cur[2 * i]))))
-                .collect();
-        } else {
-            l_cur = fold_ext4(&l_cur, ch);
-            r_cur = fold_ext4(&r_cur, ch);
-        }
-    }
-
-    let term = eval_poly_ext4(rounds.last().unwrap(), *challenges.last().unwrap());
-    (
-        BlindedEinSumExt4Proof { gmask_sum, rounds },
-        rho,
-        challenges,
-        l_cur[0],
-        r_cur[0],
-        term,
-    )
-}
-
-/// Build custom `mc = 15` (`c = 32,768, w0 = 65,536, blow = 8, n0 = 524,288, zk = true`) online WHIR shape.
-fn online_zk_shape_mc15(m_vars_list: &[usize]) -> WhirExt4MatrixShape {
-    let mut indexed: Vec<(usize, usize)> = m_vars_list.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut offset = 0usize;
-    let mut by_orig = vec![
-        SubtableMeta {
-            id: 0,
-            m_vars: 0,
-            base_cell: 0,
-        };
-        m_vars_list.len()
-    ];
-    for (orig_id, m_v) in indexed {
-        assert_eq!(offset & ((1usize << m_v) - 1), 0);
-        by_orig[orig_id] = SubtableMeta {
-            id: orig_id,
-            m_vars: m_v,
-            base_cell: offset,
-        };
-        offset += 1usize << m_v;
-    }
-    let mc = 15usize;
-    let c = 1usize << mc; // 32,768
-    let w0 = 2 * c; // 65,536
-    let blow = WHIR_EXT4_BLOWUP; // 8
-    let n0 = blow * w0; // 524,288 = 2^19
-    let needed_rows = offset.max(64).div_ceil(c);
-    let rd = (needed_rows + 4).max(8).next_power_of_two();
-    let mr = rd.trailing_zeros() as usize;
-    WhirExt4MatrixShape {
-        mr,
-        mc,
-        rd,
-        usable_rows: rd - 4,
-        c,
-        w0,
-        blow,
-        n0,
-        zk: true,
-        r_total: rd + 12,
-        subtables: by_orig,
-    }
 }
 
 // ================================================================================================
@@ -4709,19 +3429,19 @@ fn canonical_range_bucket_plans() -> Vec<RangeBucketPlan> {
 }
 
 // ================================================================================================
-// §8. Complete `Full24LayerQwen35Receipt`, Prover (`prove_full_24l_qwen35_turn`), & Standalone Verifier
+// §8. Complete `Full24LayerQwen35Receipt` (`Ext10` + `Digest400`), Prover, & Standalone Verifier
 // ================================================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecSecEinSumOpening {
-    pub prf: BlindedEinSumExt4Proof,
-    pub left_at_r: Ext4,
+    pub prf: BlindedEinSumExt10Proof,
+    pub left_at_r: Ext10,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecPubWeightEinSumOpening {
-    pub prf: BlindedEinSumExt4Proof,
-    pub weight_at_r: Ext4,
+    pub prf: BlindedEinSumExt10Proof,
+    pub weight_at_r: Ext10,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4730,20 +3450,23 @@ pub struct Full24LayerQwen35Receipt {
     pub prompt_tokens: [u32; FULL_24L_SEQ_LEN],
     pub emitted_next_token_id: u32,
     pub claimed_max_logit: i32,
-    pub online_roots: [[u8; 32]; 4],
-    pub range_d1b_proofs: Vec<D1bRangeExt4Proof>,
-    pub lut_d1b_proofs: [D1bRangeExt4Proof; 5], // `[silu, sig, sp, expneg, rsqrt_norm]`
-    pub weight_matmul_proofs: Vec<SecPubWeightEinSumOpening>, // `12` weight contractions + `conv1d` + `sp*alog` + `3 uq9*wgain` = `17`
-    pub pub_ind_proofs: Vec<BlindedEinSumExt4Proof>,          // public-indicator zerochecks / RoPE
-    pub sec_sec_proofs: Vec<SecSecEinSumOpening>, // bilinear witness × witness contractions
-    pub linear_point_evals: Vec<Ext4>,            // claimed point evaluations for linear equations
+    pub online_tree_nonce: [u8; 32],
+    pub online_joint_root: Digest400,
+    pub range_d1b_proofs: Vec<D1bRangeExt10Proof>,
+    pub lut_d1b_proofs: [D1bRangeExt10Proof; 5],
+    pub weight_matmul_proofs: Vec<SecPubWeightEinSumOpening>,
+    pub pub_ind_proofs: Vec<BlindedEinSumExt10Proof>,
+    pub sec_sec_proofs: Vec<SecSecEinSumOpening>,
+    pub d1b_eval_count: u16,
+    pub init_eval_count: u16,
+    pub linear_point_evals: Vec<Ext10>,
     pub weight_whir_proof: PublicWeightOpeningProof24L,
-    pub online_whir_proof: WhirBatchOpeningProofExt4,
+    pub online_whir_proof: WhirBatchOpeningProofExt10,
 }
 
 impl Full24LayerQwen35Receipt {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2_600_000);
+        let mut out = Vec::with_capacity(2_200_000);
         out.extend_from_slice(FULL_24L_MAGIC);
         self.model_root.write_to(&mut out);
         for &t in &self.prompt_tokens {
@@ -4751,9 +3474,8 @@ impl Full24LayerQwen35Receipt {
         }
         out.extend_from_slice(&self.emitted_next_token_id.to_le_bytes());
         out.extend_from_slice(&self.claimed_max_logit.to_le_bytes());
-        for r in &self.online_roots {
-            out.extend_from_slice(r);
-        }
+        out.extend_from_slice(&self.online_tree_nonce);
+        out.extend_from_slice(&self.online_joint_root);
         out.push(self.range_d1b_proofs.len() as u8);
         for p in &self.range_d1b_proofs {
             p.write_to(&mut out);
@@ -4775,7 +3497,9 @@ impl Full24LayerQwen35Receipt {
             sp.prf.write_to(&mut out);
             out.extend_from_slice(&sp.left_at_r.to_bytes());
         }
-        pack_ext4_slice(&self.linear_point_evals, &mut out);
+        out.extend_from_slice(&self.d1b_eval_count.to_le_bytes());
+        out.extend_from_slice(&self.init_eval_count.to_le_bytes());
+        pack_ext10_slice(&self.linear_point_evals, &mut out);
         self.weight_whir_proof.write_to(&mut out);
         self.online_whir_proof.write_to(&mut out);
         out
@@ -4794,24 +3518,22 @@ impl Full24LayerQwen35Receipt {
         }
         let emitted_next_token_id = cur.read_u32()?;
         let claimed_max_logit = i32::from_le_bytes(cur.read_exact(4)?.try_into().unwrap());
-        let mut online_roots = [[0u8; 32]; 4];
-        for r in &mut online_roots {
-            *r = cur.read_arr32()?;
-        }
+        let online_tree_nonce = cur.read_arr32()?;
+        let online_joint_root = read_digest50(&mut cur)?;
         let n_rng = cur.read_u8()? as usize;
         if n_rng == 0 || n_rng > 16 {
             return Err("invalid range_d1b_proofs count".into());
         }
         let mut range_d1b_proofs = Vec::with_capacity(n_rng);
         for _ in 0..n_rng {
-            range_d1b_proofs.push(D1bRangeExt4Proof::read_from(&mut cur)?);
+            range_d1b_proofs.push(D1bRangeExt10Proof::read_from(&mut cur)?);
         }
         let lut_d1b_proofs = [
-            D1bRangeExt4Proof::read_from(&mut cur)?,
-            D1bRangeExt4Proof::read_from(&mut cur)?,
-            D1bRangeExt4Proof::read_from(&mut cur)?,
-            D1bRangeExt4Proof::read_from(&mut cur)?,
-            D1bRangeExt4Proof::read_from(&mut cur)?,
+            D1bRangeExt10Proof::read_from(&mut cur)?,
+            D1bRangeExt10Proof::read_from(&mut cur)?,
+            D1bRangeExt10Proof::read_from(&mut cur)?,
+            D1bRangeExt10Proof::read_from(&mut cur)?,
+            D1bRangeExt10Proof::read_from(&mut cur)?,
         ];
         let n_wm = cur.read_u8()? as usize;
         if n_wm > 32 {
@@ -4819,8 +3541,8 @@ impl Full24LayerQwen35Receipt {
         }
         let mut weight_matmul_proofs = Vec::with_capacity(n_wm);
         for _ in 0..n_wm {
-            let prf = BlindedEinSumExt4Proof::read_from(&mut cur)?;
-            let weight_at_r = cur.read_ext4()?;
+            let prf = BlindedEinSumExt10Proof::read_from(&mut cur)?;
+            let weight_at_r = read_ext10_raw(&mut cur)?;
             weight_matmul_proofs.push(SecPubWeightEinSumOpening { prf, weight_at_r });
         }
         let n_pi = cur.read_u8()? as usize;
@@ -4829,7 +3551,7 @@ impl Full24LayerQwen35Receipt {
         }
         let mut pub_ind_proofs = Vec::with_capacity(n_pi);
         for _ in 0..n_pi {
-            pub_ind_proofs.push(BlindedEinSumExt4Proof::read_from(&mut cur)?);
+            pub_ind_proofs.push(BlindedEinSumExt10Proof::read_from(&mut cur)?);
         }
         let n_ss = cur.read_u8()? as usize;
         if n_ss > 64 {
@@ -4837,13 +3559,18 @@ impl Full24LayerQwen35Receipt {
         }
         let mut sec_sec_proofs = Vec::with_capacity(n_ss);
         for _ in 0..n_ss {
-            let prf = BlindedEinSumExt4Proof::read_from(&mut cur)?;
-            let left_at_r = cur.read_ext4()?;
+            let prf = BlindedEinSumExt10Proof::read_from(&mut cur)?;
+            let left_at_r = read_ext10_raw(&mut cur)?;
             sec_sec_proofs.push(SecSecEinSumOpening { prf, left_at_r });
         }
-        let linear_point_evals = unpack_ext4_slice(&mut cur, 512)?;
+        let d1b_eval_count = u16::from_le_bytes(cur.read_exact(2)?.try_into().unwrap());
+        let init_eval_count = u16::from_le_bytes(cur.read_exact(2)?.try_into().unwrap());
+        let linear_point_evals = unpack_ext10_slice(&mut cur, 512)?;
+        if (d1b_eval_count as usize) + (init_eval_count as usize) > linear_point_evals.len() {
+            return Err("linear_point_evals segment counts exceed slice len".into());
+        }
         let weight_whir_proof = PublicWeightOpeningProof24L::read_from(&mut cur)?;
-        let online_whir_proof = WhirBatchOpeningProofExt4::read_from(&mut cur)?;
+        let online_whir_proof = WhirBatchOpeningProofExt10::read_from(&mut cur)?;
         if cur.remaining() != 0 {
             return Err(format!(
                 "trailing {} bytes in Full24LayerQwen35Receipt",
@@ -4855,12 +3582,15 @@ impl Full24LayerQwen35Receipt {
             prompt_tokens,
             emitted_next_token_id,
             claimed_max_logit,
-            online_roots,
+            online_tree_nonce,
+            online_joint_root,
             range_d1b_proofs,
             lut_d1b_proofs,
             weight_matmul_proofs,
             pub_ind_proofs,
             sec_sec_proofs,
+            d1b_eval_count,
+            init_eval_count,
             linear_point_evals,
             weight_whir_proof,
             online_whir_proof,
@@ -4872,80 +3602,76 @@ impl Full24LayerQwen35Receipt {
     }
 }
 
-/// Canonical list of all `GMaskSpecExt4` names & round counts (shared deterministically by prover & verifier!).
-fn all_gmask_specs_24l() -> Vec<GMaskSpecExt4> {
+fn all_gmask_specs_24l() -> Vec<GMaskSpecExt10> {
     vec![
-        // 17 `SecPubWeightEinSumOpening`:
-        GMaskSpecExt4::new("wm_gdn_qkv", 5 + 10, 3),
-        GMaskSpecExt4::new("wm_gdn_z", 5 + 10, 3),
-        GMaskSpecExt4::new("wm_gdn_b", 5 + 10, 3),
-        GMaskSpecExt4::new("wm_gdn_a", 5 + 10, 3),
-        GMaskSpecExt4::new("wm_gdn_out", 5 + 11, 3),
-        GMaskSpecExt4::new("wm_gdn_conv", 18 + 2, 3),
-        GMaskSpecExt4::new("wm_gdn_sp_alog", 9, 3),
-        GMaskSpecExt4::new("wm_gqa_q", 3 + 10, 3),
-        GMaskSpecExt4::new("wm_gqa_gate", 3 + 10, 3),
-        GMaskSpecExt4::new("wm_gqa_k", 3 + 10, 3),
-        GMaskSpecExt4::new("wm_gqa_v", 3 + 10, 3),
-        GMaskSpecExt4::new("wm_gqa_o", 3 + 11, 3),
-        GMaskSpecExt4::new("wm_mlp_gate", 5 + 10, 3),
-        GMaskSpecExt4::new("wm_mlp_up", 5 + 10, 3),
-        GMaskSpecExt4::new("wm_mlp_down", 5 + 12, 3),
-        GMaskSpecExt4::new("wm_lm_head", 1 + 9, 3), // `10` rounds (`mu_s = 1, kappa = 9` since `num_rounds >= 1`!)
-        GMaskSpecExt4::new("wm_rms0_gain", 20, 3),
-        GMaskSpecExt4::new("wm_rms1_gain", 21, 3),
-        GMaskSpecExt4::new("wm_rms2_gain", 19, 3),
-        // `pub_ind_proofs`:
-        GMaskSpecExt4::new("pi_gdn_gamma_zc", 17, 3),
-        GMaskSpecExt4::new("pi_gdn_lwy_slt", 17, 3),
-        GMaskSpecExt4::new("pi_gdn_awy_ut", 17, 3),
-        GMaskSpecExt4::new("pi_gqa_rope_q_diag", 18, 3),
-        GMaskSpecExt4::new("pi_gqa_rope_q_cross", 18, 3),
-        GMaskSpecExt4::new("pi_gqa_rope_k_diag", 16, 3),
-        GMaskSpecExt4::new("pi_gqa_rope_k_cross", 16, 3),
-        GMaskSpecExt4::new("pi_gqa_sc_caus", 14, 3),
-        GMaskSpecExt4::new("pi_gqa_sel_caus", 14, 3),
-        GMaskSpecExt4::new("pi_gqa_usm_caus", 14, 3),
-        GMaskSpecExt4::new("pi_gqa_esm_caus", 14, 3),
-        GMaskSpecExt4::new("pi_gqa_psm_caus", 14, 3),
-        GMaskSpecExt4::new("pi_gqa_dpsm_caus", 14, 3),
-        GMaskSpecExt4::new("pi_rms0_dnorm", 10, 3),
-        GMaskSpecExt4::new("pi_rms1_dnorm", 14, 3),
-        GMaskSpecExt4::new("pi_rms2_dnorm", 11, 3),
-        // `sec_sec_proofs`:
-        GMaskSpecExt4::new("ss_gdn_gamma_rec", 17, 3),
-        GMaskSpecExt4::new("ss_gdn_dkk", 9 + 7, 3),
-        GMaskSpecExt4::new("ss_gdn_bg", 17, 3),
-        GMaskSpecExt4::new("ss_gdn_lwy", 17, 3),
-        GMaskSpecExt4::new("ss_gdn_dqk", 9 + 7, 3),
-        GMaskSpecExt4::new("ss_gdn_awy", 17, 3),
-        GMaskSpecExt4::new("ss_gdn_vbeta", 20, 3),
-        GMaskSpecExt4::new("ss_gdn_uwy_solve", 9 + 4, 3),
-        GMaskSpecExt4::new("ss_gdn_ywy_read", 9 + 4, 3),
-        GMaskSpecExt4::new("ss_gdn_gated", 20, 3),
-        GMaskSpecExt4::new("ss_gqa_qk", 10 + 8, 3),
-        GMaskSpecExt4::new("ss_gqa_sel_bool", 14, 3),
-        GMaskSpecExt4::new("ss_gqa_sel_max", 14, 3),
-        GMaskSpecExt4::new("ss_gqa_psm_div", 14, 3),
-        GMaskSpecExt4::new("ss_gqa_pv", 6 + 4, 3),
-        GMaskSpecExt4::new("ss_gqa_aog", 18, 3),
-        GMaskSpecExt4::new("ss_mlp_swiglu", 21, 3),
-        GMaskSpecExt4::new("ss_rms0_sq", 20, 3),
-        GMaskSpecExt4::new("ss_rms0_p4u", 10, 3),
-        GMaskSpecExt4::new("ss_rms0_p2r", 10, 3),
-        GMaskSpecExt4::new("ss_rms0_xrho", 20, 3),
-        GMaskSpecExt4::new("ss_rms1_sq", 21, 3),
-        GMaskSpecExt4::new("ss_rms1_p4u", 14, 3),
-        GMaskSpecExt4::new("ss_rms1_p2r", 14, 3),
-        GMaskSpecExt4::new("ss_rms1_xrho", 21, 3),
-        GMaskSpecExt4::new("ss_rms2_sq", 19, 3),
-        GMaskSpecExt4::new("ss_rms2_p4u", 11, 3),
-        GMaskSpecExt4::new("ss_rms2_p2r", 11, 3),
-        GMaskSpecExt4::new("ss_rms2_xrho", 19, 3),
+        GMaskSpecExt10::new("wm_gdn_qkv", 5 + 10, 3),
+        GMaskSpecExt10::new("wm_gdn_z", 5 + 10, 3),
+        GMaskSpecExt10::new("wm_gdn_b", 5 + 10, 3),
+        GMaskSpecExt10::new("wm_gdn_a", 5 + 10, 3),
+        GMaskSpecExt10::new("wm_gdn_out", 5 + 11, 3),
+        GMaskSpecExt10::new("wm_gdn_conv", 18 + 2, 3),
+        GMaskSpecExt10::new("wm_gdn_sp_alog", 9, 3),
+        GMaskSpecExt10::new("wm_gqa_q", 3 + 10, 3),
+        GMaskSpecExt10::new("wm_gqa_gate", 3 + 10, 3),
+        GMaskSpecExt10::new("wm_gqa_k", 3 + 10, 3),
+        GMaskSpecExt10::new("wm_gqa_v", 3 + 10, 3),
+        GMaskSpecExt10::new("wm_gqa_o", 3 + 11, 3),
+        GMaskSpecExt10::new("wm_mlp_gate", 5 + 10, 3),
+        GMaskSpecExt10::new("wm_mlp_up", 5 + 10, 3),
+        GMaskSpecExt10::new("wm_mlp_down", 5 + 12, 3),
+        GMaskSpecExt10::new("wm_lm_head", 1 + 9, 3),
+        GMaskSpecExt10::new("wm_rms0_gain", 20, 3),
+        GMaskSpecExt10::new("wm_rms1_gain", 21, 3),
+        GMaskSpecExt10::new("wm_rms2_gain", 19, 3),
+        GMaskSpecExt10::new("pi_gdn_gamma_zc", 17, 3),
+        GMaskSpecExt10::new("pi_gdn_lwy_slt", 17, 3),
+        GMaskSpecExt10::new("pi_gdn_awy_ut", 17, 3),
+        GMaskSpecExt10::new("pi_gqa_rope_q_diag", 18, 3),
+        GMaskSpecExt10::new("pi_gqa_rope_q_cross", 18, 3),
+        GMaskSpecExt10::new("pi_gqa_rope_k_diag", 16, 3),
+        GMaskSpecExt10::new("pi_gqa_rope_k_cross", 16, 3),
+        GMaskSpecExt10::new("pi_gqa_sc_caus", 14, 3),
+        GMaskSpecExt10::new("pi_gqa_sel_caus", 14, 3),
+        GMaskSpecExt10::new("pi_gqa_usm_caus", 14, 3),
+        GMaskSpecExt10::new("pi_gqa_esm_caus", 14, 3),
+        GMaskSpecExt10::new("pi_gqa_psm_caus", 14, 3),
+        GMaskSpecExt10::new("pi_gqa_dpsm_caus", 14, 3),
+        GMaskSpecExt10::new("pi_rms0_dnorm", 10, 3),
+        GMaskSpecExt10::new("pi_rms1_dnorm", 14, 3),
+        GMaskSpecExt10::new("pi_rms2_dnorm", 11, 3),
+        GMaskSpecExt10::new("ss_gdn_gamma_rec", 17, 3),
+        GMaskSpecExt10::new("ss_gdn_dkk", 9 + 7, 3),
+        GMaskSpecExt10::new("ss_gdn_bg", 17, 3),
+        GMaskSpecExt10::new("ss_gdn_lwy", 17, 3),
+        GMaskSpecExt10::new("ss_gdn_dqk", 9 + 7, 3),
+        GMaskSpecExt10::new("ss_gdn_awy", 17, 3),
+        GMaskSpecExt10::new("ss_gdn_vbeta", 20, 3),
+        GMaskSpecExt10::new("ss_gdn_uwy_solve", 9 + 4, 3),
+        GMaskSpecExt10::new("ss_gdn_ywy_read", 9 + 4, 3),
+        GMaskSpecExt10::new("ss_gdn_gated", 20, 3),
+        GMaskSpecExt10::new("ss_gqa_qk", 10 + 8, 3),
+        GMaskSpecExt10::new("ss_gqa_sel_bool", 14, 3),
+        GMaskSpecExt10::new("ss_gqa_sel_max", 14, 3),
+        GMaskSpecExt10::new("ss_gqa_psm_div", 14, 3),
+        GMaskSpecExt10::new("ss_gqa_pv", 6 + 4, 3),
+        GMaskSpecExt10::new("ss_gqa_aog", 18, 3),
+        GMaskSpecExt10::new("ss_mlp_swiglu", 21, 3),
+        GMaskSpecExt10::new("ss_rms0_sq", 20, 3),
+        GMaskSpecExt10::new("ss_rms0_p4u", 10, 3),
+        GMaskSpecExt10::new("ss_rms0_p2r", 10, 3),
+        GMaskSpecExt10::new("ss_rms0_xrho", 20, 3),
+        GMaskSpecExt10::new("ss_rms1_sq", 21, 3),
+        GMaskSpecExt10::new("ss_rms1_p4u", 14, 3),
+        GMaskSpecExt10::new("ss_rms1_p2r", 14, 3),
+        GMaskSpecExt10::new("ss_rms1_xrho", 21, 3),
+        GMaskSpecExt10::new("ss_rms2_sq", 19, 3),
+        GMaskSpecExt10::new("ss_rms2_p4u", 11, 3),
+        GMaskSpecExt10::new("ss_rms2_p2r", 11, 3),
+        GMaskSpecExt10::new("ss_rms2_xrho", 19, 3),
     ]
 }
 
-fn concat_pts(parts: &[&[Ext4]]) -> Vec<Ext4> {
+fn concat_pts(parts: &[&[Ext10]]) -> Vec<Ext10> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
     let mut out = Vec::with_capacity(len);
     for p in parts {
@@ -4954,36 +3680,35 @@ fn concat_pts(parts: &[&[Ext4]]) -> Vec<Ext4> {
     out
 }
 
-fn bits_to_ext4(val: usize, num_bits: usize) -> Vec<Ext4> {
+fn bits_to_ext10(val: usize, num_bits: usize) -> Vec<Ext10> {
     (0..num_bits)
         .map(|b| {
             if ((val >> b) & 1) == 1 {
-                Ext4::ONE
+                Ext10::ONE
             } else {
-                Ext4::ZERO
+                Ext10::ZERO
             }
         })
         .collect()
 }
 
-/// Evaluate `\widetilde{T}(low, z_{mid}, hi)` (`T` has `low` at `[0..log_lo)`, `mid` at `[log_lo..log_lo+log_mid)`,
-/// `hi` at `[log_lo+log_mid..)`) into `out[hi + (low << log_hi)]` (`hi` at low bits for `prove_gmask_einsum_par_ext4`!).
 fn fold_mid_u32_for_einsum(
     tab: &[u32],
     log_lo: usize,
     log_mid: usize,
     log_hi: usize,
-    z_mid: &[Ext4],
-) -> Vec<Ext4> {
+    z_mid: &[Ext10],
+) -> Vec<Ext10> {
     let lo_len = 1usize << log_lo;
     let mid_len = 1usize << log_mid;
     let hi_len = 1usize << log_hi;
     assert_eq!(tab.len(), lo_len * mid_len * hi_len);
-    let eq_mid = build_eq_table_lsb_ext4(z_mid);
-    let rows: Vec<Vec<Ext4>> = (0..hi_len)
+    let eq_mid = build_eq_table_lsb_ext10(z_mid);
+    let p_u128 = P as u128;
+    let rows: Vec<Vec<Ext10>> = (0..hi_len)
         .into_par_iter()
         .map(|hi| {
-            let mut acc_lo = vec![[0u128; 4]; lo_len];
+            let mut acc_lo = vec![[0u128; 10]; lo_len];
             let hi_base = hi << (log_lo + log_mid);
             for m in 0..mid_len {
                 let ew = eq_mid[m].0;
@@ -4991,27 +3716,19 @@ fn fold_mid_u32_for_einsum(
                 for lo in 0..lo_len {
                     let v = sl[lo] as u128;
                     if v != 0 {
-                        acc_lo[lo][0] += v * (ew[0] as u128);
-                        acc_lo[lo][1] += v * (ew[1] as u128);
-                        acc_lo[lo][2] += v * (ew[2] as u128);
-                        acc_lo[lo][3] += v * (ew[3] as u128);
+                        for l in 0..10 {
+                            acc_lo[lo][l] += v * (ew[l] as u128);
+                        }
                     }
                 }
             }
             acc_lo
                 .into_iter()
-                .map(|a| {
-                    Ext4([
-                        (a[0] % (P as u128)) as u32,
-                        (a[1] % (P as u128)) as u32,
-                        (a[2] % (P as u128)) as u32,
-                        (a[3] % (P as u128)) as u32,
-                    ])
-                })
+                .map(|a| Ext10(std::array::from_fn(|l| (a[l] % p_u128) as u32)))
                 .collect()
         })
         .collect();
-    let mut out = vec![Ext4::ZERO; hi_len * lo_len];
+    let mut out = vec![Ext10::ZERO; hi_len * lo_len];
     for (hi, vec_lo) in rows.into_iter().enumerate() {
         for (lo, val) in vec_lo.into_iter().enumerate() {
             out[hi + (lo << log_hi)] = val;
@@ -5020,7 +3737,7 @@ fn fold_mid_u32_for_einsum(
     out
 }
 
-fn online_shapes_24l(num_range_buckets: usize) -> [WhirExt4MatrixShape; 4] {
+fn online_shapes_24l(num_range_buckets: usize) -> [WhirExt10MatrixShape; 4] {
     let m0_vars = [
         22, 22, 22, 22, 22, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 19, 19, 17, 17, 17, 17, 17,
         17, 17, 17, 17, 17, 17, 17, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
@@ -5033,7 +3750,7 @@ fn online_shapes_24l(num_range_buckets: usize) -> [WhirExt4MatrixShape; 4] {
     assert_eq!(plans.len(), num_range_buckets);
     let mut m2_vars = vec![
         21, 21, 21, 21, 21, 21, 21, 19, 19, 19, 19, 19, 18, 18, 18, 17, 15, 15, 15, 15, 12, 12, 12,
-        12,
+        12, 12, 12, 12, 12, 12, 12,
     ];
     for pl in &plans {
         m2_vars.push(pl.m_tab);
@@ -5049,26 +3766,33 @@ fn online_shapes_24l(num_range_buckets: usize) -> [WhirExt4MatrixShape; 4] {
         ]);
     }
     [
-        online_zk_shape_mc15(&m0_vars),
-        online_zk_shape_mc15(&m1_vars),
-        online_zk_shape_mc15(&m2_vars),
-        online_zk_shape_mc15(&m3_vars),
+        WhirExt10MatrixShape::new_zk_mc19(&m0_vars),
+        WhirExt10MatrixShape::new_zk_mc19(&m1_vars),
+        WhirExt10MatrixShape::new_zk_mc19(&m2_vars),
+        WhirExt10MatrixShape::new_zk_mc19(&m3_vars),
     ]
 }
 
-// Re-indexed Matrix-2 tail subtables cleanly supporting dynamic `canonical_range_bucket_plans()`:
 const M2D_MULT_RSQRT: usize = 15; // 17
 const M2D_MULT_SILU: usize = 16; // 15
 const M2D_MULT_SIG: usize = 17; // 15
 const M2D_MULT_SP: usize = 18; // 15
 const M2D_MULT_EXPNEG: usize = 19; // 15
-const M2D_GM_LIMB0: usize = 20; // 12
-const M2D_GM_LIMB1: usize = 21; // 12
-const M2D_GM_LIMB2: usize = 22; // 12
-const M2D_GM_LIMB3: usize = 23; // 12
-const M2D_RANGE_MULT_BASE: usize = 24;
+const M2D_GM_LIMBS: [usize; 10] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
+const M2D_RANGE_MULT_BASE: usize = 30;
 
-/// Tokenize a prompt with `QwenBpeTokenizer`, verify `QwenBpeRom` membership, and prove all 24 layers!
+/// Canonical interactive Fiat-Shamir round count of `Full24LayerQwen35Receipt` (`480 < 512`):
+/// - `1` (`tup_beta`s + `alpha`s) + `1` (`etas_s0`) + `325` (`step = 0..=24` lockstep `D1b` GKR) = `327`,
+/// - `1` (`z_*` parallel squeeze) + `22` (`rho`s + `21` lockstep `BlindedEinSum` rounds) = `23`,
+/// - `58` (`PublicWeight` WHIR: `1` `beta` + `9` `row_sc` + `22` `col_sc` + `1` `gammas` + `1` `th_ev`
+///   + `[5 + 6 + 6 + 6]` 4-stage progressive cascade + `1` final shift queries),
+/// - `72` (`Online` WHIR: `1` `betas + rhos` + `26` `mc=19, mr_max=7` lockstep `row_sc`
+///   + `1` `bgms + lams` + `20` `shared_csc` + `1` `gammas` + `1` `mus + ths`
+///   + `[6 + 5 + 5 + 5]` 4-stage progressive cascade + `1` final shift queries).
+///
+/// Total = `327 + 23 + 58 + 72` = **`480 < 512`**!
+pub const FULL_24L_EXPECTED_INTERACTIVE_ROUNDS: usize = 480;
+
 pub fn prove_full_24l_qwen35_turn_from_prompt(
     weights: &PrecomputedModelWeights24L,
     tokenizer: &QwenBpeTokenizer,
@@ -5093,8 +3817,6 @@ pub fn prove_full_24l_qwen35_turn(
     prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, None)
 }
 
-/// Adversarial receipt builder (`tamper = Some(...)`) that executes with the requested `+1` fault /
-/// cross-layer splice and generates a freshly committed `Full24LayerQwen35Receipt` to test soundness!
 pub fn prove_tampered_full_24l_qwen35_turn(
     weights: &PrecomputedModelWeights24L,
     prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
@@ -5103,7 +3825,48 @@ pub fn prove_tampered_full_24l_qwen35_turn(
     prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, Some(tamper))
 }
 
-type WitPtMapFn = fn(&[Ext4]) -> Vec<Ext4>;
+type WitPtMapFn = fn(&[Ext10]) -> Vec<Ext10>;
+
+struct TermProveCtx {
+    term_evs: Vec<Ext10>,
+    online_claims: [Vec<JointLinearClaimExt10>; 4],
+    weight_claims: Vec<PublicWeightClaim24L>,
+    weight_matmul_proofs: Vec<SecPubWeightEinSumOpening>,
+    pub_ind_proofs: Vec<BlindedEinSumExt10Proof>,
+    sec_sec_proofs: Vec<SecSecEinSumOpening>,
+}
+
+impl TermProveCtx {
+    fn push_term_eval(
+        &mut self,
+        mats_all: &[&Vec<Vec<u32>>; 4],
+        mat_id: usize,
+        st: usize,
+        pt: Vec<Ext10>,
+    ) -> Ext10 {
+        let v = mle_eval_bb_at_ext10(&mats_all[mat_id][st], &pt);
+        self.term_evs.push(v);
+        self.online_claims[mat_id].push(JointLinearClaimExt10::point_eval(st, pt, v));
+        v
+    }
+}
+
+fn absorb_terminal_einsum_batch(
+    tr: &mut Ext10Transcript,
+    term_evs: &[Ext10],
+    wm_proofs: &[SecPubWeightEinSumOpening],
+    ss_proofs: &[SecSecEinSumOpening],
+) {
+    let mut buf = Vec::with_capacity(term_evs.len() + wm_proofs.len() + ss_proofs.len());
+    buf.extend_from_slice(term_evs);
+    for wp in wm_proofs {
+        buf.push(wp.weight_at_r);
+    }
+    for sp in ss_proofs {
+        buf.push(sp.left_at_r);
+    }
+    tr.absorb_ext10_slice(b"term_es_batch", &buf);
+}
 
 fn prove_full_24l_qwen35_turn_inner(
     weights: &PrecomputedModelWeights24L,
@@ -5139,32 +3902,28 @@ fn prove_full_24l_qwen35_turn_inner(
     let m1 = wit.m1;
     let m3 = wit.m3;
 
-    // Assemble `m2` (`0..15` from `wit.m2`, `15..24` = LUT mults + GMask limbs, `24..` = range mults):
     let range_plans = canonical_range_bucket_plans();
     let shapes = online_shapes_24l(range_plans.len());
 
     let gm_specs = all_gmask_specs_24l();
-    let mut gm_rng = CShakeRng::from_seed(b"QW35-24L-GMASK-RNG-V1", &os_random_seed_32());
-    let gmask = GMaskExt4::sample(gm_specs.clone(), &mut gm_rng);
-    let gm_limbs = gmask.to_four_bb_tables();
-    assert_eq!(gm_limbs[0].len(), 4096, "expected GMaskExt4 limb len 4096");
+    let mut gm_rng = CShakeRng::from_seed(b"QW35-24L-GMASK10-RNG-V2", &os_random_seed_32());
+    let gmask = GMaskExt10::sample(gm_specs.clone(), &mut gm_rng);
+    let gm_limbs = gmask.to_ten_bb_tables();
+    assert_eq!(gm_limbs[0].len(), 4096, "expected GMaskExt10 limb len 4096");
 
     let mut m2 = Vec::with_capacity(M2D_RANGE_MULT_BASE + range_plans.len());
     for i in 0..15 {
         m2.push(wit.m2[i].clone());
     }
-    // Placeholders `15..24`:
     m2.push(vec![0u32; 1 << 17]); // 15: Rsqrt
     m2.push(vec![0u32; 1 << 15]); // 16: SiLU
     m2.push(vec![0u32; 1 << 15]); // 17: Sigmoid
     m2.push(vec![0u32; 1 << 15]); // 18: Softplus
     m2.push(vec![0u32; 1 << 15]); // 19: ExpNeg
-    m2.push(gm_limbs[0].clone()); // 20
-    m2.push(gm_limbs[1].clone()); // 21
-    m2.push(gm_limbs[2].clone()); // 22
-    m2.push(gm_limbs[3].clone()); // 23
+    for limb in &gm_limbs {
+        m2.push(limb.clone()); // 20..30
+    }
 
-    // Build virtual range buffers & their `D1b` multiplicities in parallel:
     let mats_ref = [&m0, &m1, &m2, &m3];
     let range_bufs_and_mults: Vec<(Vec<u32>, Vec<u32>)> = range_plans
         .par_iter()
@@ -5186,8 +3945,7 @@ fn prove_full_24l_qwen35_turn_inner(
         m2.push(mult.clone());
     }
 
-    // Build virtual LUT witness buffers & their multiplicities:
-    // 0: `SiLU` (`m_wit = 23 = 8,388,608`): `M0_CONV_PRE` (`2^{22}`) + `M2_MLP_GATE` (`2^{21}`) + `M0_Z_PROJ` (`2^{20}`)
+    // Virtual LUT buffers:
     let mut silu_wx = vec![0u32; 1 << 23];
     let mut silu_wy = vec![0u32; 1 << 23];
     silu_wx[0..(1 << 22)].copy_from_slice(&m0[M0_CONV_PRE]);
@@ -5200,12 +3958,10 @@ fn prove_full_24l_qwen35_turn_inner(
         .copy_from_slice(&m0[M0_Z_SILU]);
     let mut mult_silu = vec![0u32; 1 << 15];
     for &xb in &silu_wx {
-        let idx = (bb_to_signed_i64(xb) + 16_384) as usize;
-        mult_silu[idx] += 1;
+        mult_silu[(bb_to_signed_i64(xb) + 16_384) as usize] += 1;
     }
     m2[M2D_MULT_SILU] = mult_silu;
 
-    // 1: `Sigmoid` (`m_wit = 19 = 524,288`): `M1_GATE` (`2^{18}`) + `M0_B_PROJ` (`2^{13}`) + pad `(0, 512)`
     let mut sig_wx = vec![0u32; 1 << 19];
     let mut sig_wy = vec![512u32; 1 << 19];
     sig_wx[0..(1 << 18)].copy_from_slice(&m1[M1_GATE]);
@@ -5214,24 +3970,20 @@ fn prove_full_24l_qwen35_turn_inner(
     sig_wy[(1 << 18)..(1 << 18) + (1 << 13)].copy_from_slice(&m0[M0_BETA_Q10]);
     let mut mult_sig = vec![0u32; 1 << 15];
     for &xb in &sig_wx {
-        let idx = (bb_to_signed_i64(xb) + 16_384) as usize;
-        mult_sig[idx] += 1;
+        mult_sig[(bb_to_signed_i64(xb) + 16_384) as usize] += 1;
     }
     m2[M2D_MULT_SIG] = mult_sig;
 
-    // 2: `Softplus` (`m_wit = 15 = 32,768`): `M0_SP_IN` (`2^{13}`) + pad `(0, sp(0))`
     let mut sp_wx = vec![0u32; 1 << 15];
     let mut sp_wy = vec![luts.sp_y_bb[16_384]; 1 << 15];
     sp_wx[0..(1 << 13)].copy_from_slice(&m0[M0_SP_IN]);
     sp_wy[0..(1 << 13)].copy_from_slice(&m0[M0_SP_Q8]);
     let mut mult_sp = vec![0u32; 1 << 15];
     for &xb in &sp_wx {
-        let idx = (bb_to_signed_i64(xb) + 16_384) as usize;
-        mult_sp[idx] += 1;
+        mult_sp[(bb_to_signed_i64(xb) + 16_384) as usize] += 1;
     }
     m2[M2D_MULT_SP] = mult_sp;
 
-    // 3: `ExpNeg` (`m_wit = 15 = 32,768`): `M1_U_SM` (`2^{14}`) + `M0_G_EXP` (`2^{13}`) + pad `(0, 4096)`
     let mut en_wu = vec![0u32; 1 << 15];
     let mut en_wy = vec![4096u32; 1 << 15];
     en_wu[0..(1 << 14)].copy_from_slice(&m1[M1_U_SM]);
@@ -5244,7 +3996,6 @@ fn prove_full_24l_qwen35_turn_inner(
     }
     m2[M2D_MULT_EXPNEG] = mult_en;
 
-    // 4: `RsqrtNorm` (`m_wit = 17 = 131,072`): `NormGdn128` (`2^{14}`) + `NormGqa256` (`2^{11}`) + `Norm1024` (`2^{10}`)
     let mut rsq_wcols: [Vec<u32>; 5] =
         std::array::from_fn(|c| vec![if c == 1 { 1u32 } else { 0u32 }; 1 << 17]);
     let rsq_srcs = [
@@ -5265,27 +4016,26 @@ fn prove_full_24l_qwen35_turn_inner(
             0usize
         } else {
             let e = (p4.trailing_zeros() / 2) as u8;
-            let u = u_val as u16;
-            luts.rsqrt_slot_map[&(e, u)]
+            luts.rsqrt_slot_map[&(e, u_val as u16)]
         };
         mult_rsq[slot] += 1;
     }
     m2[M2D_MULT_RSQRT] = mult_rsq;
 
-    // Commit all 4 online ZK super-matrices (`WhirExt4Pcs`, `zk = true`)!
+    // Joint Stage-0 commitment across all 4 online ZK super-matrices:
     let m0_slices: Vec<&[u32]> = m0.iter().map(|v| v.as_slice()).collect();
     let m1_slices: Vec<&[u32]> = m1.iter().map(|v| v.as_slice()).collect();
     let m2_slices: Vec<&[u32]> = m2.iter().map(|v| v.as_slice()).collect();
     let m3_slices: Vec<&[u32]> = m3.iter().map(|v| v.as_slice()).collect();
+    let online_batch = JointOnlineCommittedBatchExt10::commit(
+        shapes.clone(),
+        [&m0_slices, &m1_slices, &m2_slices, &m3_slices],
+    );
+    let online_tree_nonce = online_batch.tree_nonce;
+    let online_joint_root = online_batch.root;
 
-    let mat0 = WhirCommittedMatrixExt4::commit_with_shape(shapes[0].clone(), &m0_slices, None);
-    let mat1 = WhirCommittedMatrixExt4::commit_with_shape(shapes[1].clone(), &m1_slices, None);
-    let mat2 = WhirCommittedMatrixExt4::commit_with_shape(shapes[2].clone(), &m2_slices, None);
-    let mat3 = WhirCommittedMatrixExt4::commit_with_shape(shapes[3].clone(), &m3_slices, None);
-    let online_roots = [mat0.root, mat1.root, mat2.root, mat3.root];
-
-    // Initialize transcript & absorb ALL public roots and turn parameters BEFORE any challenge!
-    let mut tr = CShakeTranscript::new(b"QW35-FULL24L-AUDIT-V1");
+    // Transcript initialization:
+    let mut tr = Ext10Transcript::new(b"QW35-FULL24L-AUDIT-EXT10-V2");
     weights.model_root.absorb_into(&mut tr);
     for (i, &t) in prompt_tokens.iter().enumerate() {
         tr.absorb_u32(b"tok_in", (i as u32) ^ (t << 5));
@@ -5293,112 +4043,107 @@ fn prove_full_24l_qwen35_turn_inner(
     }
     tr.absorb_u32(b"tok_out", wit.emitted_token_id);
     tr.absorb_u32(b"max_logit", wit.claimed_max_logit as u32);
-    for (m_idx, r) in online_roots.iter().enumerate() {
-        tr.absorb_u32(b"onl_idx", m_idx as u32);
-        tr.absorb_root(b"onl_root", r);
+    tr.absorb_nonce32(b"onl_nonce", &online_tree_nonce);
+    tr.absorb_digest50(b"onl_root", &online_joint_root);
+
+    // Step A & B: Lockstep 13-Tree `D1b` LogUp-GKR (`8` range buckets + `5` non-linear public LUTs):
+    let mut d1b_tasks: Vec<D1bProverTask<'_>> = Vec::with_capacity(range_plans.len() + 5);
+    for (pl, (buf, mult)) in range_plans.iter().zip(range_bufs_and_mults.iter()) {
+        d1b_tasks.push(D1bProverTask::Range {
+            rem_table: buf,
+            mult_table: mult,
+            m_wit: pl.m_wit,
+            m_tab: pl.m_tab,
+        });
     }
-
-    let mut online_claims: [Vec<JointLinearClaimExt4>; 4] =
-        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut weight_claims: Vec<PublicWeightClaim24L> = Vec::new();
-    let gm_limb_ids = [M2D_GM_LIMB0, M2D_GM_LIMB1, M2D_GM_LIMB2, M2D_GM_LIMB3];
-
-    // Step A: Prove all consolidated virtual `D1b` range buckets & discharge leaf evaluations!
-    let mut range_d1b_proofs = Vec::with_capacity(range_plans.len());
-    for (b_idx, (pl, (buf, mult))) in range_plans
-        .iter()
-        .zip(range_bufs_and_mults.iter())
-        .enumerate()
-    {
-        let (prf, z_leaf) = prove_d1b_range_par_ext4(buf, mult, pl.m_wit, pl.m_tab, &mut tr);
-        online_claims[2].push(JointLinearClaimExt4::point_eval(
-            M2D_RANGE_MULT_BASE + b_idx,
-            z_leaf[..pl.m_tab].to_vec(),
-            prf.mult_leaf_eval,
-        ));
-        // Discharge `prf.rem_leaf_eval` across the 4 matrices by evaluating each matrix's slices + constant sum:
-        // Wait: a `JointLinearClaimExt4` applies to ONE matrix! Since a bucket can span `mat 0..3`, send `3`
-        // sub-sums (or compute per-matrix sub-sum in `linear_point_evals`!). Sending per-matrix sub-sums (`<= 4` `Ext4`s)
-        // lets each matrix check its own `JointLinearClaimExt4` while the verifier checks `sum_m sub_m + const_sum == prf.rem_leaf_eval`!
-        range_d1b_proofs.push((prf, z_leaf));
-    }
-
-    // Step B: Prove all 5 consolidated virtual `D1b` non-linear public LUTs!
-    let (prf_silu, beta_silu, z_silu) = prove_d1b_tuple_public_table_par_ext4(
-        &[&silu_wx, &silu_wy],
-        &[&luts.silu_x_bb, &luts.silu_y_bb],
-        &m2[M2D_MULT_SILU],
-        &mut tr,
-    );
-    let (prf_sig, beta_sig, z_sig) = prove_d1b_tuple_public_table_par_ext4(
-        &[&sig_wx, &sig_wy],
-        &[&luts.sig_x_bb, &luts.sig_y_bb],
-        &m2[M2D_MULT_SIG],
-        &mut tr,
-    );
-    let (prf_sp, beta_sp, z_sp) = prove_d1b_tuple_public_table_par_ext4(
-        &[&sp_wx, &sp_wy],
-        &[&luts.sp_x_bb, &luts.sp_y_bb],
-        &m2[M2D_MULT_SP],
-        &mut tr,
-    );
-    let (prf_en, beta_en, z_en) = prove_d1b_tuple_public_table_par_ext4(
-        &[&en_wu, &en_wy],
-        &[&luts.expneg_u_bb, &luts.expneg_y_bb],
-        &m2[M2D_MULT_EXPNEG],
-        &mut tr,
-    );
-    let (prf_rsq, beta_rsq, z_rsq) = prove_d1b_tuple_public_table_par_ext4(
-        &[
+    d1b_tasks.push(D1bProverTask::TuplePublic {
+        wit_cols: vec![&silu_wx, &silu_wy],
+        pub_cols: vec![&luts.silu_x_bb, &luts.silu_y_bb],
+        mult_table: &m2[M2D_MULT_SILU],
+    });
+    d1b_tasks.push(D1bProverTask::TuplePublic {
+        wit_cols: vec![&sig_wx, &sig_wy],
+        pub_cols: vec![&luts.sig_x_bb, &luts.sig_y_bb],
+        mult_table: &m2[M2D_MULT_SIG],
+    });
+    d1b_tasks.push(D1bProverTask::TuplePublic {
+        wit_cols: vec![&sp_wx, &sp_wy],
+        pub_cols: vec![&luts.sp_x_bb, &luts.sp_y_bb],
+        mult_table: &m2[M2D_MULT_SP],
+    });
+    d1b_tasks.push(D1bProverTask::TuplePublic {
+        wit_cols: vec![&en_wu, &en_wy],
+        pub_cols: vec![&luts.expneg_u_bb, &luts.expneg_y_bb],
+        mult_table: &m2[M2D_MULT_EXPNEG],
+    });
+    d1b_tasks.push(D1bProverTask::TuplePublic {
+        wit_cols: vec![
             &rsq_wcols[0],
             &rsq_wcols[1],
             &rsq_wcols[2],
             &rsq_wcols[3],
             &rsq_wcols[4],
         ],
-        &[
+        pub_cols: vec![
             &luts.rsqrt_norm_cols[0],
             &luts.rsqrt_norm_cols[1],
             &luts.rsqrt_norm_cols[2],
             &luts.rsqrt_norm_cols[3],
             &luts.rsqrt_norm_cols[4],
         ],
-        &m2[M2D_MULT_RSQRT],
-        &mut tr,
-    );
+        mult_table: &m2[M2D_MULT_RSQRT],
+    });
 
-    let mut linear_point_evals: Vec<Ext4> = Vec::with_capacity(256);
-    let mats_all = [&m0, &m1, &m2, &m3];
-    let push_eval = |mat_id: usize,
-                     st: usize,
-                     pt: Vec<Ext4>,
-                     tr_ref: &mut CShakeTranscript,
-                     lin_evs: &mut Vec<Ext4>,
-                     onl_cl: &mut [Vec<JointLinearClaimExt4>; 4]|
-     -> Ext4 {
-        let v = mle_eval_bb_at_ext4(&mats_all[mat_id][st], &pt);
-        tr_ref.absorb_ext4(b"lin_ev", v);
-        lin_evs.push(v);
-        onl_cl[mat_id].push(JointLinearClaimExt4::point_eval(st, pt, v));
-        v
+    let (mut all_d1b_proofs, tup_betas, mut all_d1b_z_leaves) =
+        prove_d1b_lockstep_batch_ext10(&d1b_tasks, &mut tr);
+    drop(d1b_tasks);
+    drop(range_bufs_and_mults);
+
+    let lut_vec: Vec<D1bRangeExt10Proof> = all_d1b_proofs.split_off(range_plans.len());
+    let lut_z_vec: Vec<Vec<Ext10>> = all_d1b_z_leaves.split_off(range_plans.len());
+    let lut_d1b_proofs: [D1bRangeExt10Proof; 5] = lut_vec.try_into().ok().unwrap();
+    let [z_silu, z_sig, z_sp, z_en, z_rsq]: [Vec<Ext10>; 5] = lut_z_vec.try_into().ok().unwrap();
+    let beta_rsq = tup_betas[4];
+
+    let mut tctx = TermProveCtx {
+        term_evs: Vec::with_capacity(128),
+        online_claims: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        weight_claims: Vec::with_capacity(32),
+        weight_matmul_proofs: Vec::with_capacity(19),
+        pub_ind_proofs: Vec::with_capacity(16),
+        sec_sec_proofs: Vec::with_capacity(29),
     };
 
-    // Discharge virtual range `rem_leaf_eval`s via per-matrix `JointLinearClaimExt4`:
-    let mut final_range_proofs = Vec::with_capacity(range_d1b_proofs.len());
-    for (pl, (prf, z_leaf)) in range_plans.iter().zip(range_d1b_proofs) {
-        let mut by_mat: [Vec<LinearTermExt4>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        let mut mat_vals = [Ext4::ZERO; 4];
+    let mats_all = [&m0, &m1, &m2, &m3];
+    let gm_specs_ref: &[GMaskSpecExt10] = &gm_specs;
+    let gm_limb_ids = M2D_GM_LIMBS;
+
+    let mut d1b_evs: Vec<Ext10> = Vec::with_capacity(48);
+    for (b_idx, ((pl, prf), z_leaf)) in range_plans
+        .iter()
+        .zip(all_d1b_proofs.iter())
+        .zip(all_d1b_z_leaves.iter())
+        .enumerate()
+    {
+        tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(
+            M2D_RANGE_MULT_BASE + b_idx,
+            z_leaf[..pl.m_tab].to_vec(),
+            prf.mult_leaf_eval,
+        ));
+        let mut by_mat: [Vec<LinearTermExt10>; 4] =
+            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut mat_vals = [Ext10::ZERO; 4];
         for sl in &pl.slices {
             let prefix = sl.base_cell >> sl.m_vars;
-            let mut pref_ev = Ext4::ONE;
+            let mut pref_ev = Ext10::ONE;
             for (b, &zb) in z_leaf[sl.m_vars..pl.m_wit].iter().enumerate() {
                 let bit = (prefix >> b) & 1;
-                pref_ev = pref_ev.mul(if bit == 1 { zb } else { Ext4::ONE.sub(zb) });
+                pref_ev = pref_ev.mul(if bit == 1 { zb } else { Ext10::ONE.sub(zb) });
             }
             let sub_pt = z_leaf[..sl.m_vars].to_vec();
-            let s_val = mle_eval_bb_at_ext4(&mats_all[sl.mat_id][sl.subtable], &sub_pt);
+            let s_val = mle_eval_bb_at_ext10(&mats_all[sl.mat_id][sl.subtable], &sub_pt);
             mat_vals[sl.mat_id] = mat_vals[sl.mat_id].add(pref_ev.mul(s_val));
-            by_mat[sl.mat_id].push(LinearTermExt4::PointEval {
+            by_mat[sl.mat_id].push(LinearTermExt10::PointEval {
                 subtable: sl.subtable,
                 point: sub_pt,
                 weight: pref_ev,
@@ -5407,192 +4152,169 @@ fn prove_full_24l_qwen35_turn_inner(
         for m_id in 0..4 {
             if !by_mat[m_id].is_empty() {
                 let mv = mat_vals[m_id];
-                tr.absorb_ext4(b"rng_mev", mv);
-                linear_point_evals.push(mv);
-                online_claims[m_id].push(JointLinearClaimExt4 {
+                d1b_evs.push(mv);
+                tctx.online_claims[m_id].push(JointLinearClaimExt10 {
                     terms: std::mem::take(&mut by_mat[m_id]),
                     rhs: mv,
                 });
             }
         }
-        final_range_proofs.push(prf);
     }
 
-    // Discharge virtual LUT leaf evaluations:
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_SILU,
         z_silu[..15].to_vec(),
-        prf_silu.mult_leaf_eval,
+        lut_d1b_proofs[0].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_SIG,
         z_sig[..15].to_vec(),
-        prf_sig.mult_leaf_eval,
+        lut_d1b_proofs[1].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_SP,
         z_sp[..15].to_vec(),
-        prf_sp.mult_leaf_eval,
+        lut_d1b_proofs[2].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_EXPNEG,
         z_en[..15].to_vec(),
-        prf_en.mult_leaf_eval,
+        lut_d1b_proofs[3].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_RSQRT,
         z_rsq[..17].to_vec(),
-        prf_rsq.mult_leaf_eval,
+        lut_d1b_proofs[4].mult_leaf_eval,
     ));
 
-    // SiLU virtual leaf (`m_wit = 23`):
-    {
-        let _ = beta_silu;
-        let _ = push_eval(
-            0,
-            M0_CONV_PRE,
-            z_silu[..22].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_CONV_SILU,
-            z_silu[..22].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            2,
-            M2_MLP_GATE,
-            z_silu[..21].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            2,
-            M2_GATE_SILU,
-            z_silu[..21].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_Z_PROJ,
-            z_silu[..20].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_Z_SILU,
-            z_silu[..20].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-    }
-    // Sigmoid virtual leaf (`m_wit = 19`):
-    {
-        let _ = beta_sig;
-        let _ = push_eval(
-            1,
-            M1_GATE,
-            z_sig[..18].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_SIG_GATE,
-            z_sig[..18].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_B_PROJ,
-            z_sig[..13].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_BETA_Q10,
-            z_sig[..13].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-    }
-    // Softplus virtual leaf (`m_wit = 15`):
-    {
-        let _ = beta_sp;
-        let _ = push_eval(
-            0,
-            M0_SP_IN,
-            z_sp[..13].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_SP_Q8,
-            z_sp[..13].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-    }
-    // ExpNeg virtual leaf (`m_wit = 15`):
-    {
-        let _ = beta_en;
-        let _ = push_eval(
-            1,
-            M1_U_SM,
-            z_en[..14].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_E_SM_RAW,
-            z_en[..14].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_G_EXP,
-            z_en[..13].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_ALPHA_Q12,
-            z_en[..13].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-    }
-    // RsqrtNorm virtual leaf (`m_wit = 17`, all in `mat 3`):
+    let push_d1b_eval = |mat_id: usize,
+                         st: usize,
+                         pt: Vec<Ext10>,
+                         evs: &mut Vec<Ext10>,
+                         onl_cl: &mut [Vec<JointLinearClaimExt10>; 4]| {
+        let v = mle_eval_bb_at_ext10(&mats_all[mat_id][st], &pt);
+        evs.push(v);
+        onl_cl[mat_id].push(JointLinearClaimExt10::point_eval(st, pt, v));
+    };
+    push_d1b_eval(
+        0,
+        M0_CONV_PRE,
+        z_silu[..22].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_CONV_SILU,
+        z_silu[..22].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        2,
+        M2_MLP_GATE,
+        z_silu[..21].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        2,
+        M2_GATE_SILU,
+        z_silu[..21].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_Z_PROJ,
+        z_silu[..20].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_Z_SILU,
+        z_silu[..20].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+
+    push_d1b_eval(
+        1,
+        M1_GATE,
+        z_sig[..18].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        1,
+        M1_SIG_GATE,
+        z_sig[..18].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_B_PROJ,
+        z_sig[..13].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_BETA_Q10,
+        z_sig[..13].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+
+    push_d1b_eval(
+        0,
+        M0_SP_IN,
+        z_sp[..13].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_SP_Q8,
+        z_sp[..13].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+
+    push_d1b_eval(
+        1,
+        M1_U_SM,
+        z_en[..14].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        1,
+        M1_E_SM_RAW,
+        z_en[..14].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_G_EXP,
+        z_en[..13].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+    push_d1b_eval(
+        0,
+        M0_ALPHA_Q12,
+        z_en[..13].to_vec(),
+        &mut d1b_evs,
+        &mut tctx.online_claims,
+    );
+
     {
         let mut terms = Vec::with_capacity(15);
-        let mut bp = Ext4::ONE;
+        let mut bp = Ext10::ONE;
         for &co in &col_offs {
             for &(grp, dst_off, len) in &rsq_srcs {
                 let mv = len.trailing_zeros() as usize;
@@ -5600,9 +4322,9 @@ fn prove_full_24l_qwen35_turn_inner(
                 let mut pref = bp;
                 for (b, &zb) in z_rsq[mv..17].iter().enumerate() {
                     let bit = (prefix >> b) & 1;
-                    pref = pref.mul(if bit == 1 { zb } else { Ext4::ONE.sub(zb) });
+                    pref = pref.mul(if bit == 1 { zb } else { Ext10::ONE.sub(zb) });
                 }
-                terms.push(LinearTermExt4::PointEval {
+                terms.push(LinearTermExt10::PointEval {
                     subtable: grp * RGRP_STRIDE + co,
                     point: z_rsq[..mv].to_vec(),
                     weight: pref,
@@ -5610,26 +4332,37 @@ fn prove_full_24l_qwen35_turn_inner(
             }
             bp = bp.mul(beta_rsq);
         }
-        // Account for padded tail `[18432 + 1024 = 19456 .. 131072)` having `pow2 == 1` (`beta_rsq^1`):
         let used = (1usize << 14) + (1usize << 11) + (1usize << 10);
-        let pad_ind = Ext4::ONE.sub(eval_lt_const_mle(&z_rsq, used));
-        let rhs_rsq = prf_rsq.rem_leaf_eval.sub(beta_rsq.mul(pad_ind));
-        online_claims[3].push(JointLinearClaimExt4 {
+        let pad_ind = Ext10::ONE.sub(eval_lt_const_mle(&z_rsq, used));
+        let rhs_rsq = lut_d1b_proofs[4].rem_leaf_eval.sub(beta_rsq.mul(pad_ind));
+        tctx.online_claims[3].push(JointLinearClaimExt10 {
             terms,
             rhs: rhs_rsq,
         });
     }
+    tr.absorb_ext10_slice(b"d1b_weld_evs", &d1b_evs);
 
-    let mut weight_matmul_proofs: Vec<SecPubWeightEinSumOpening> = Vec::with_capacity(19);
-    let mut pub_ind_proofs: Vec<BlindedEinSumExt4Proof> = Vec::with_capacity(16);
-    let mut sec_sec_proofs: Vec<SecSecEinSumOpening> = Vec::with_capacity(28);
+    // Clone `z_tr` at post-`D1b` state to squeeze all initial `z_*` points in ONE verifier round!
+    let mut z_tr = tr.clone();
+    let base_z_oracle = z_tr.oracle_calls();
 
-    // Helper for standard batched 2D weight matmul (`X[d, t, l] * W[d, j, l] = out_div * Y[j, t, l] + REM[j, t, l] - (out_div/2) * act`):
+    let mut init_evs: Vec<Ext10> = Vec::with_capacity(128);
+    let eval_init = |mat_id: usize, st: usize, pt: &[Ext10], evs: &mut Vec<Ext10>| -> Ext10 {
+        let v = mle_eval_bb_at_ext10(&mats_all[mat_id][st], pt);
+        evs.push(v);
+        v
+    };
+
+    type FinishFn<'a> = Box<dyn FnOnce(SolvedEinSumExt10, &mut TermProveCtx) + 'a>;
+    let mut ein_inputs: Vec<EinSumProverInput> = Vec::with_capacity(64);
+    let mut ein_finishes: Vec<FinishFn<'_>> = Vec::with_capacity(64);
+
+    // Step C: `19` `weight_matmul_proofs`:
     struct MatmulJob<'a> {
         spec: &'a str,
         x_mat: usize,
         x_st: usize,
-        x_layer_map: Option<&'a [usize]>, // if `Some(indices)`, `X` is in `Norm1024 YOUT` at `slot = indices[l]`!
+        x_layer_map: Option<&'a [usize]>,
         wst: usize,
         y_mat: usize,
         y_st: usize,
@@ -5637,20 +4370,18 @@ fn prove_full_24l_qwen35_turn_inner(
         log_d: usize,
         log_j: usize,
         log_l: usize,
-        out_div: u32,
-        j_bound: usize,
-        l_bound: usize,
     }
-    let gdn_ln1_slots: Vec<usize> = GDN_LAYER_INDICES.to_vec();
-    let gqa_ln1_slots: Vec<usize> = GQA_LAYER_INDICES.to_vec();
-    let mlp_ln2_slots: Vec<usize> = (0..NUM_LAYERS).map(|l| 32 + l).collect();
+    const MLP_LN2_SLOTS: [usize; NUM_LAYERS] = [
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+        55,
+    ];
 
     let mm_jobs = [
         MatmulJob {
             spec: "wm_gdn_qkv",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gdn_ln1_slots),
+            x_layer_map: Some(&GDN_LAYER_INDICES),
             wst: WST_GDN_QKV,
             y_mat: 0,
             y_st: M0_QKV,
@@ -5658,15 +4389,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 13,
             log_l: 5,
-            out_div: 512,
-            j_bound: GDN_QKV_DIM,
-            l_bound: NUM_GDN_LAYERS,
         },
         MatmulJob {
             spec: "wm_gdn_z",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gdn_ln1_slots),
+            x_layer_map: Some(&GDN_LAYER_INDICES),
             wst: WST_GDN_Z,
             y_mat: 0,
             y_st: M0_Z_PROJ,
@@ -5674,15 +4402,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 11,
             log_l: 5,
-            out_div: 512,
-            j_bound: 2048,
-            l_bound: NUM_GDN_LAYERS,
         },
         MatmulJob {
             spec: "wm_gdn_b",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gdn_ln1_slots),
+            x_layer_map: Some(&GDN_LAYER_INDICES),
             wst: WST_GDN_B,
             y_mat: 0,
             y_st: M0_B_PROJ,
@@ -5690,15 +4415,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 4,
             log_l: 5,
-            out_div: 512,
-            j_bound: 16,
-            l_bound: NUM_GDN_LAYERS,
         },
         MatmulJob {
             spec: "wm_gdn_a",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gdn_ln1_slots),
+            x_layer_map: Some(&GDN_LAYER_INDICES),
             wst: WST_GDN_A,
             y_mat: 0,
             y_st: M0_A_PROJ,
@@ -5706,9 +4428,6 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 4,
             log_l: 5,
-            out_div: 512,
-            j_bound: 16,
-            l_bound: NUM_GDN_LAYERS,
         },
         MatmulJob {
             spec: "wm_gdn_out",
@@ -5722,15 +4441,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 11,
             log_j: 10,
             log_l: 5,
-            out_div: 64,
-            j_bound: 1024,
-            l_bound: NUM_GDN_LAYERS,
         },
         MatmulJob {
             spec: "wm_gqa_q",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gqa_ln1_slots),
+            x_layer_map: Some(&GQA_LAYER_INDICES),
             wst: WST_GQA_Q,
             y_mat: 1,
             y_st: M1_Q_RAW,
@@ -5738,15 +4454,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 11,
             log_l: 3,
-            out_div: 512,
-            j_bound: 2048,
-            l_bound: NUM_GQA_LAYERS,
         },
         MatmulJob {
             spec: "wm_gqa_gate",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gqa_ln1_slots),
+            x_layer_map: Some(&GQA_LAYER_INDICES),
             wst: WST_GQA_GATE,
             y_mat: 1,
             y_st: M1_GATE,
@@ -5754,15 +4467,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 11,
             log_l: 3,
-            out_div: 512,
-            j_bound: 2048,
-            l_bound: NUM_GQA_LAYERS,
         },
         MatmulJob {
             spec: "wm_gqa_k",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gqa_ln1_slots),
+            x_layer_map: Some(&GQA_LAYER_INDICES),
             wst: WST_GQA_K,
             y_mat: 1,
             y_st: M1_K_RAW,
@@ -5770,15 +4480,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 9,
             log_l: 3,
-            out_div: 512,
-            j_bound: 512,
-            l_bound: NUM_GQA_LAYERS,
         },
         MatmulJob {
             spec: "wm_gqa_v",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&gqa_ln1_slots),
+            x_layer_map: Some(&GQA_LAYER_INDICES),
             wst: WST_GQA_V,
             y_mat: 1,
             y_st: M1_V_PROJ,
@@ -5786,9 +4493,6 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 9,
             log_l: 3,
-            out_div: 512,
-            j_bound: 512,
-            l_bound: NUM_GQA_LAYERS,
         },
         MatmulJob {
             spec: "wm_gqa_o",
@@ -5802,15 +4506,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 11,
             log_j: 10,
             log_l: 3,
-            out_div: 64,
-            j_bound: 1024,
-            l_bound: NUM_GQA_LAYERS,
         },
         MatmulJob {
             spec: "wm_mlp_gate",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&mlp_ln2_slots),
+            x_layer_map: Some(&MLP_LN2_SLOTS),
             wst: WST_MLP_GATE,
             y_mat: 2,
             y_st: M2_MLP_GATE,
@@ -5818,15 +4519,12 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 12,
             log_l: 5,
-            out_div: 512,
-            j_bound: D_FF,
-            l_bound: NUM_LAYERS,
         },
         MatmulJob {
             spec: "wm_mlp_up",
             x_mat: 3,
             x_st: RGRP_YOUT,
-            x_layer_map: Some(&mlp_ln2_slots),
+            x_layer_map: Some(&MLP_LN2_SLOTS),
             wst: WST_MLP_UP,
             y_mat: 2,
             y_st: M2_MLP_UP,
@@ -5834,9 +4532,6 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 10,
             log_j: 12,
             log_l: 5,
-            out_div: 512,
-            j_bound: D_FF,
-            l_bound: NUM_LAYERS,
         },
         MatmulJob {
             spec: "wm_mlp_down",
@@ -5850,41 +4545,24 @@ fn prove_full_24l_qwen35_turn_inner(
             log_d: 12,
             log_j: 10,
             log_l: 5,
-            out_div: 32,
-            j_bound: 1024,
-            l_bound: NUM_LAYERS,
         },
     ];
 
     for job in &mm_jobs {
-        let z_j = tr.squeeze_ext4_vec(b"mm_zj", job.log_j, true);
-        let z_t = tr.squeeze_ext4_vec(b"mm_zt", LOG_SEQ, true);
-        let z_l = tr.squeeze_ext4_vec(b"mm_zl", job.log_l, true);
+        let z_j = z_tr.squeeze_ext10_vec(b"mm_zj", job.log_j, true);
+        let z_t = z_tr.squeeze_ext10_vec(b"mm_zt", LOG_SEQ, true);
+        let z_l = z_tr.squeeze_ext10_vec(b"mm_zl", job.log_l, true);
         let y_pt = concat_pts(&[&z_j, &z_t, &z_l]);
-        let _ = push_eval(
-            job.y_mat,
-            job.y_st,
-            y_pt.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            job.y_mat,
-            job.rem_st,
-            y_pt,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let y_ev = eval_init(job.y_mat, job.y_st, &y_pt, &mut init_evs);
+        let r_ev = eval_init(job.y_mat, job.rem_st, &y_pt, &mut init_evs);
 
         let w_folded =
             weights.fold_mid_weight_for_einsum(job.wst, job.log_d, job.log_j, job.log_l, &z_j);
         let x_folded = if let Some(slot_map) = job.x_layer_map {
             let d_len = 1usize << job.log_d;
             let l_len = 1usize << job.log_l;
-            let eq_t = build_eq_table_lsb_ext4(&z_t);
-            let mut xf = vec![Ext4::ZERO; l_len * d_len];
+            let eq_t = build_eq_table_lsb_ext10(&z_t);
+            let mut xf = vec![Ext10::ZERO; l_len * d_len];
             for (li, &slot) in slot_map.iter().enumerate() {
                 for (t, &ew) in eq_t.iter().enumerate() {
                     let base = (t + (slot << LOG_SEQ)) << job.log_d;
@@ -5906,118 +4584,122 @@ fn prove_full_24l_qwen35_turn_inner(
             )
         };
 
-        let (prf, rho, ch, _x_at_r, w_at_r, term) = prove_gmask_einsum_par_ext4(
-            &x_folded, &w_folded, job.log_l, job.log_d, &z_l, &gmask, job.spec, &mut tr,
-        );
-        tr.absorb_ext4(b"mm_wr", w_at_r);
-        let r_l = &ch[..job.log_l];
-        let r_d = &ch[job.log_l..];
-        weight_claims.push(PublicWeightClaim24L::point_eval(
+        let (spec, x_mat, x_st, x_lmap, wst, y_mat, y_st, rem_st, log_l) = (
+            job.spec,
+            job.x_mat,
+            job.x_st,
+            job.x_layer_map,
             job.wst,
-            concat_pts(&[r_d, &z_j, r_l]),
-            w_at_r,
-        ));
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, job.spec, &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-
-        let eq_zl = eq_mle_ext4(&z_l, r_l);
-        let scale_x = eq_zl.mul(w_at_r);
-        if let Some(slot_map) = job.x_layer_map {
-            let eq_rl = build_eq_table_lsb_ext4(r_l);
-            let mut x_val = Ext4::ZERO;
-            let mut x_terms = Vec::with_capacity(slot_map.len());
-            for (li, &slot) in slot_map.iter().enumerate() {
-                let s_bits = bits_to_ext4(slot, 6);
-                let pt = concat_pts(&[r_d, &z_t, &s_bits]);
-                let v = mle_eval_bb_at_ext4(&m3[RGRP_YOUT], &pt);
-                x_val = x_val.add(eq_rl[li].mul(v));
-                x_terms.push(LinearTermExt4::PointEval {
-                    subtable: RGRP_YOUT,
-                    point: pt,
-                    weight: eq_rl[li],
-                });
-            }
-            tr.absorb_ext4(b"mm_xmap", x_val);
-            linear_point_evals.push(x_val);
-            online_claims[3].push(JointLinearClaimExt4 {
-                terms: x_terms,
-                rhs: x_val,
-            });
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                Vec::new(),
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term.sub(scale_x.mul(x_val)),
-            ));
-        } else if job.x_mat == 2 {
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                vec![LinearTermExt4::PointEval {
-                    subtable: job.x_st,
-                    point: concat_pts(&[r_d, &z_t, r_l]),
-                    weight: scale_x,
-                }],
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term,
-            ));
-        } else {
-            let x_pt = concat_pts(&[r_d, &z_t, r_l]);
-            let xv = push_eval(
-                job.x_mat,
-                job.x_st,
-                x_pt,
-                &mut tr,
-                &mut linear_point_evals,
-                &mut online_claims,
-            );
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                Vec::new(),
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term.sub(scale_x.mul(xv)),
-            ));
-        }
-        let _ = (job.out_div, job.j_bound, job.l_bound);
-        weight_matmul_proofs.push(SecPubWeightEinSumOpening {
-            prf,
-            weight_at_r: w_at_r,
+            job.y_mat,
+            job.y_st,
+            job.rem_st,
+            job.log_l,
+        );
+        ein_inputs.push(EinSumProverInput {
+            left_tab: x_folded,
+            right_tab: w_folded,
+            mu_s: job.log_l,
+            kappa: job.log_d,
+            z_s: z_l.clone(),
+            spec_name: spec.to_string(),
         });
+        let m3_ref = &m3;
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[y_mat].push(JointLinearClaimExt10::point_eval(
+                y_st,
+                y_pt.clone(),
+                y_ev,
+            ));
+            tc.online_claims[y_mat].push(JointLinearClaimExt10::point_eval(rem_st, y_pt, r_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                right_at_r: w_at_r,
+                term,
+                ..
+            } = sol;
+            let (r_l, r_d) = (&ch[..log_l], &ch[log_l..]);
+            tc.weight_claims.push(PublicWeightClaim24L::point_eval(
+                wst,
+                concat_pts(&[r_d, &z_j, r_l]),
+                w_at_r,
+            ));
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, spec, &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            let scale_x = eq_mle_ext10(&z_l, r_l).mul(w_at_r);
+            if let Some(slot_map) = x_lmap {
+                let eq_rl = build_eq_table_lsb_ext10(r_l);
+                let mut x_val = Ext10::ZERO;
+                let mut x_terms = Vec::with_capacity(slot_map.len());
+                for (li, &slot) in slot_map.iter().enumerate() {
+                    let pt = concat_pts(&[r_d, &z_t, &bits_to_ext10(slot, 6)]);
+                    let v = mle_eval_bb_at_ext10(&m3_ref[RGRP_YOUT], &pt);
+                    x_val = x_val.add(eq_rl[li].mul(v));
+                    x_terms.push(LinearTermExt10::PointEval {
+                        subtable: RGRP_YOUT,
+                        point: pt,
+                        weight: eq_rl[li],
+                    });
+                }
+                tc.term_evs.push(x_val);
+                tc.online_claims[3].push(JointLinearClaimExt10 {
+                    terms: x_terms,
+                    rhs: x_val,
+                });
+                tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    Vec::new(),
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term.sub(scale_x.mul(x_val)),
+                ));
+            } else if x_mat == 2 {
+                tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    vec![LinearTermExt10::PointEval {
+                        subtable: x_st,
+                        point: concat_pts(&[r_d, &z_t, r_l]),
+                        weight: scale_x,
+                    }],
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term,
+                ));
+            } else {
+                let xv = tc.push_term_eval(&mats_all, x_mat, x_st, concat_pts(&[r_d, &z_t, r_l]));
+                tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    Vec::new(),
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term.sub(scale_x.mul(xv)),
+                ));
+            }
+            tc.weight_matmul_proofs.push(SecPubWeightEinSumOpening {
+                prf,
+                weight_at_r: w_at_r,
+            });
+        }));
     }
 
-    // `wm_gdn_conv` (`mu_s = 18` `(c: 13, g: 5)`, `kappa = 2` `kw`):
+    // `wm_gdn_conv`:
     {
-        let z_c = tr.squeeze_ext4_vec(b"conv_zc", 13, true);
-        let z_t = tr.squeeze_ext4_vec(b"conv_zt", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"conv_zg", 5, true);
+        let z_c = z_tr.squeeze_ext10_vec(b"conv_zc", 13, true);
+        let z_t = z_tr.squeeze_ext10_vec(b"conv_zt", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"conv_zg", 5, true);
         let pt_ctg = concat_pts(&[&z_c, &z_t, &z_g]);
-        let _ = push_eval(
-            0,
-            M0_CONV_PRE,
-            pt_ctg.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_CONV,
-            pt_ctg,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let cp_ev = eval_init(0, M0_CONV_PRE, &pt_ctg, &mut init_evs);
+        let rc_ev = eval_init(0, M0_REM_CONV, &pt_ctg, &mut init_evs);
 
-        let eq_t = build_eq_table_lsb_ext4(&z_t);
+        let eq_t = build_eq_table_lsb_ext10(&z_t);
         let cg_len = 1usize << 18;
-        let mut left_conv = vec![Ext4::ZERO; cg_len * 4];
-        let mut right_conv = vec![Ext4::ZERO; cg_len * 4];
+        let mut left_conv = vec![Ext10::ZERO; cg_len * 4];
+        let mut right_conv = vec![Ext10::ZERO; cg_len * 4];
         for g in 0..GDN_PAD {
             for c in 0..GDN_QKV_PAD {
                 let cg = c + (g << 13);
@@ -6027,13 +4709,12 @@ fn prove_full_24l_qwen35_turn_inner(
                     } else {
                         0
                     };
-                    right_conv[cg + (kw << 18)] = Ext4::from_bb(bb_from_i64(wv));
-                    let mut acc = Ext4::ZERO;
+                    right_conv[cg + (kw << 18)] = Ext10::from_bb(bb_from_i64(wv));
+                    let mut acc = Ext10::ZERO;
                     for (t, &eq_val) in eq_t.iter().enumerate() {
                         if t + kw >= 3 {
                             let s = t + kw - 3;
-                            let qv = m0[M0_QKV][c + (s << 13) + (g << 17)];
-                            acc = acc.add(eq_val.scale_bb(qv));
+                            acc = acc.add(eq_val.scale_bb(m0[M0_QKV][c + (s << 13) + (g << 17)]));
                         }
                     }
                     left_conv[cg + (kw << 18)] = acc;
@@ -6041,96 +4722,96 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z_cg = concat_pts(&[&z_c, &z_g]);
-        let (prf, rho, ch, l_at_r, w_at_r, term) = prove_gmask_einsum_par_ext4(
-            &left_conv,
-            &right_conv,
-            18,
-            2,
-            &z_cg,
-            &gmask,
-            "wm_gdn_conv",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"conv_wr", w_at_r);
-        let (r_c, r_g, r_kw) = (&ch[..13], &ch[13..18], &ch[18..20]);
-        weight_claims.push(PublicWeightClaim24L::point_eval(
-            WST_GDN_CONV,
-            concat_pts(&[r_kw, r_c, r_g]),
-            w_at_r,
-        ));
-        tr.absorb_ext4(b"conv_lr", l_at_r);
-        linear_point_evals.push(l_at_r);
-        let eq_kw = build_eq_table_lsb_ext4(r_kw);
-        let mut s_terms = Vec::with_capacity(16);
-        for s in 0..16 {
-            let mut wt = Ext4::ZERO;
-            for kw in 0..4 {
-                if s + 3 >= kw && s + 3 - kw < 16 {
-                    wt = wt.add(eq_kw[kw].mul(eq_t[s + 3 - kw]));
+        ein_inputs.push(EinSumProverInput {
+            left_tab: left_conv,
+            right_tab: right_conv,
+            mu_s: 18,
+            kappa: 2,
+            z_s: z_cg.clone(),
+            spec_name: "wm_gdn_conv".to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_CONV_PRE,
+                pt_ctg.clone(),
+                cp_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_CONV,
+                pt_ctg,
+                rc_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_at_r,
+                right_at_r: w_at_r,
+                term,
+            } = sol;
+            let (r_c, r_g, r_kw) = (&ch[..13], &ch[13..18], &ch[18..20]);
+            tc.weight_claims.push(PublicWeightClaim24L::point_eval(
+                WST_GDN_CONV,
+                concat_pts(&[r_kw, r_c, r_g]),
+                w_at_r,
+            ));
+            tc.term_evs.push(l_at_r);
+            let eq_kw = build_eq_table_lsb_ext10(r_kw);
+            let mut s_terms = Vec::with_capacity(16);
+            for s in 0..16 {
+                let mut wt = Ext10::ZERO;
+                for kw in 0..4 {
+                    if s + 3 >= kw && s + 3 - kw < 16 {
+                        wt = wt.add(eq_kw[kw].mul(eq_t[s + 3 - kw]));
+                    }
                 }
+                s_terms.push(LinearTermExt10::PointEval {
+                    subtable: M0_QKV,
+                    point: concat_pts(&[r_c, &bits_to_ext10(s, 4), r_g]),
+                    weight: wt,
+                });
             }
-            let s_bits = bits_to_ext4(s, 4);
-            s_terms.push(LinearTermExt4::PointEval {
-                subtable: M0_QKV,
-                point: concat_pts(&[r_c, &s_bits, r_g]),
-                weight: wt,
+            tc.online_claims[0].push(JointLinearClaimExt10 {
+                terms: s_terms,
+                rhs: l_at_r,
             });
-        }
-        online_claims[0].push(JointLinearClaimExt4 {
-            terms: s_terms,
-            rhs: l_at_r,
-        });
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "wm_gdn_conv", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_cg, &ch[..18]).mul(l_at_r).mul(w_at_r)),
-        ));
-        weight_matmul_proofs.push(SecPubWeightEinSumOpening {
-            prf,
-            weight_at_r: w_at_r,
-        });
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "wm_gdn_conv", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_cg, &ch[..18]).mul(l_at_r).mul(w_at_r)),
+            ));
+            tc.weight_matmul_proofs.push(SecPubWeightEinSumOpening {
+                prf,
+                weight_at_r: w_at_r,
+            });
+        }));
     }
 
-    // `wm_gdn_sp_alog` (`SP_Q8[h, t, g] * EXP_ALOG[h, g] = 512 * G_EXP + REM_GEXP - 256 * act_gdn(g)`):
+    // `wm_gdn_sp_alog`:
     {
-        let z_h = tr.squeeze_ext4_vec(b"spa_zh", 4, true);
-        let z_t = tr.squeeze_ext4_vec(b"spa_zt", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"spa_zg", 5, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"spa_zh", 4, true);
+        let z_t = z_tr.squeeze_ext10_vec(b"spa_zt", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"spa_zg", 5, true);
         let pt13 = concat_pts(&[&z_h, &z_t, &z_g]);
-        let _ = push_eval(
-            0,
-            M0_G_EXP,
-            pt13.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_GEXP,
-            pt13,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let ge_ev = eval_init(0, M0_G_EXP, &pt13, &mut init_evs);
+        let rg_ev = eval_init(0, M0_REM_GEXP, &pt13, &mut init_evs);
 
-        let eq_t = build_eq_table_lsb_ext4(&z_t);
-        let mut left_hg = vec![Ext4::ZERO; 512];
-        let mut right_hg = vec![Ext4::ZERO; 512];
+        let eq_t = build_eq_table_lsb_ext10(&z_t);
+        let mut left_hg = vec![Ext10::ZERO; 512];
+        let mut right_hg = vec![Ext10::ZERO; 512];
         for g in 0..GDN_PAD {
             for h in 0..GDN_H {
                 let hg = h + (g << 4);
-                let ea = weights.read_i64(WST_GDN_ALOG, hg);
-                right_hg[hg] = Ext4::from_bb(bb_from_i64(ea));
-                let mut s = Ext4::ZERO;
+                right_hg[hg] = Ext10::from_bb(bb_from_i64(weights.read_i64(WST_GDN_ALOG, hg)));
+                let mut s = Ext10::ZERO;
                 for t in 0..16 {
                     s = s.add(eq_t[t].scale_bb(m0[M0_SP_Q8][h + (t << 4) + (g << 8)]));
                 }
@@ -6138,288 +4819,309 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (prf, rho, ch, _sp_r, w_at_r, term) = prove_gmask_einsum_par_ext4(
-            &left_hg,
-            &right_hg,
-            9,
-            0,
-            &z_hg,
-            &gmask,
-            "wm_gdn_sp_alog",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"spa_wr", w_at_r);
-        weight_claims.push(PublicWeightClaim24L::point_eval(
-            WST_GDN_ALOG,
-            ch.clone(),
-            w_at_r,
-        ));
-        let sp_ev = push_eval(
-            0,
-            M0_SP_Q8,
-            concat_pts(&[&ch[..4], &z_t, &ch[4..9]]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "wm_gdn_sp_alog", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch).mul(sp_ev).mul(w_at_r)),
-        ));
-        weight_matmul_proofs.push(SecPubWeightEinSumOpening {
-            prf,
-            weight_at_r: w_at_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: left_hg,
+            right_tab: right_hg,
+            mu_s: 9,
+            kappa: 0,
+            z_s: z_hg.clone(),
+            spec_name: "wm_gdn_sp_alog".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_G_EXP,
+                pt13.clone(),
+                ge_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(M0_REM_GEXP, pt13, rg_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                right_at_r: w_at_r,
+                term,
+                ..
+            } = sol;
+            tc.weight_claims.push(PublicWeightClaim24L::point_eval(
+                WST_GDN_ALOG,
+                ch.clone(),
+                w_at_r,
+            ));
+            let sp_ev = tc.push_term_eval(
+                &mats_all,
+                0,
+                M0_SP_Q8,
+                concat_pts(&[&ch[..4], &z_t, &ch[4..9]]),
+            );
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "wm_gdn_sp_alog", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_hg, &ch).mul(sp_ev).mul(w_at_r)),
+            ));
+            tc.weight_matmul_proofs.push(SecPubWeightEinSumOpening {
+                prf,
+                weight_at_r: w_at_r,
+            });
+        }));
     }
 
-    // `wm_lm_head` (`X_FINAL[d, t=15, slot=24] * W_EMBED[d, v] = 512 * LOGITS[v] + REM_LOGITS[v] - 256 * act_vocab(v)`):
-    // (`mu_s = 1` on `d[0]`, `kappa = 9` on `d[1..10]`, `z_s = [half]`? No, `mu_s = 1` with `eq([half], b0) = 1/2`,
-    // so `2 * sum_{b0, d_hi} eq([half], b0) X[b0, d_hi] W[b0, d_hi] == sum_{d=0}^{1023} X[d] W[d]`!!).
+    // `wm_lm_head`:
     {
-        let z_v = tr.squeeze_ext4_vec(b"lmh_zv", 18, true);
-        let _ = push_eval(
-            2,
-            M2_LOGITS,
-            z_v.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            2,
-            M2_REM_LOGITS,
-            z_v.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            2,
-            M2_DIFF_ARGMAX,
-            z_v.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        // Also open `LOGITS` at the exact Boolean hypercube point `bits(emitted_token_id)`!
-        let vstar_bits = bits_to_ext4(wit.emitted_token_id as usize, 18);
-        online_claims[2].push(JointLinearClaimExt4::point_eval(
-            M2_LOGITS,
-            vstar_bits,
-            Ext4::from_bb(bb_from_i64(wit.claimed_max_logit as i64)),
-        ));
+        let z_v = z_tr.squeeze_ext10_vec(b"lmh_zv", 18, true);
+        let log_ev = eval_init(2, M2_LOGITS, &z_v, &mut init_evs);
+        let rlog_ev = eval_init(2, M2_REM_LOGITS, &z_v, &mut init_evs);
+        let darg_ev = eval_init(2, M2_DIFF_ARGMAX, &z_v, &mut init_evs);
+        let vstar_bits = bits_to_ext10(wit.emitted_token_id as usize, 18);
+        let max_bb = Ext10::from_bb(bb_from_i64(wit.claimed_max_logit as i64));
 
         let w_emb_folded = weights.fold_mid_weight_for_einsum(WST_EMBED, 10, 18, 0, &z_v);
         let row_last = 15 + (24 << 4);
-        let x_fin: Vec<Ext4> = (0..D_MODEL)
-            .map(|d| Ext4::from_bb(m3[RGRP_YOUT][d + (row_last << 10)]))
+        let x_fin: Vec<Ext10> = (0..D_MODEL)
+            .map(|d| Ext10::from_bb(m3[RGRP_YOUT][d + (row_last << 10)]))
             .collect();
-        let z_half = [Ext4::from_bb(INV2_BB)];
-        let (prf, rho, ch, _x_r, w_at_r, term) = prove_gmask_einsum_par_ext4(
-            &x_fin,
-            &w_emb_folded,
-            1,
-            9,
-            &z_half,
-            &gmask,
-            "wm_lm_head",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"lmh_wr", w_at_r);
-        weight_claims.push(PublicWeightClaim24L::point_eval(
-            WST_EMBED,
-            concat_pts(&[&ch, &z_v]),
-            w_at_r,
-        ));
-        let t15_s24 = concat_pts(&[&ch, &bits_to_ext4(15, 4), &bits_to_ext4(24, 6)]);
-        let x_ev = push_eval(
-            3,
-            RGRP_YOUT,
-            t15_s24,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "wm_lm_head", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_half, &ch[..1]).mul(x_ev).mul(w_at_r)),
-        ));
-        weight_matmul_proofs.push(SecPubWeightEinSumOpening {
-            prf,
-            weight_at_r: w_at_r,
+        let z_half = [Ext10::from_bb(INV2_BB)];
+        ein_inputs.push(EinSumProverInput {
+            left_tab: x_fin,
+            right_tab: w_emb_folded,
+            mu_s: 1,
+            kappa: 9,
+            z_s: z_half.to_vec(),
+            spec_name: "wm_lm_head".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_LOGITS,
+                z_v.clone(),
+                log_ev,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_REM_LOGITS,
+                z_v.clone(),
+                rlog_ev,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_DIFF_ARGMAX,
+                z_v.clone(),
+                darg_ev,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_LOGITS, vstar_bits, max_bb,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                right_at_r: w_at_r,
+                term,
+                ..
+            } = sol;
+            tc.weight_claims.push(PublicWeightClaim24L::point_eval(
+                WST_EMBED,
+                concat_pts(&[&ch, &z_v]),
+                w_at_r,
+            ));
+            let t15_s24 = concat_pts(&[&ch, &bits_to_ext10(15, 4), &bits_to_ext10(24, 6)]);
+            let x_ev = tc.push_term_eval(&mats_all, 3, RGRP_YOUT, t15_s24);
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "wm_lm_head", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_half, &ch[..1]).mul(x_ev).mul(w_at_r)),
+            ));
+            tc.weight_matmul_proofs.push(SecPubWeightEinSumOpening {
+                prf,
+                weight_at_r: w_at_r,
+            });
+        }));
     }
 
-    // `wm_rms{0,1,2}_gain` (`UQ9 * W_GAIN = gain_div * YOUT + RY - (gain_div/2) * act`):
+    // `wm_rms{0,1,2}_gain`:
     for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
         let spec = ["wm_rms0_gain", "wm_rms1_gain", "wm_rms2_gain"][g_idx];
         let mf = cfg.log_d + cfg.m_row;
-        let z_full = tr.squeeze_ext4_vec(b"rmsg_zf", mf, true);
+        let z_full = z_tr.squeeze_ext10_vec(b"rmsg_zf", mf, true);
         let b = cfg.grp * RGRP_STRIDE;
-        let _ = push_eval(
-            3,
-            b + RGRP_YOUT,
-            z_full.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_RY,
-            z_full.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let y_ev = eval_init(3, b + RGRP_YOUT, &z_full, &mut init_evs);
+        let ry_ev = eval_init(3, b + RGRP_RY, &z_full, &mut init_evs);
 
         let full_len = 1usize << mf;
-        let uq9_ext: Vec<Ext4> = m3[b + RGRP_UQ9]
+        let uq9_ext: Vec<Ext10> = m3[b + RGRP_UQ9]
             .par_iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let wgain_ext: Vec<Ext4> = (0..full_len)
+        let wgain_ext: Vec<Ext10> = (0..full_len)
             .into_par_iter()
             .map(|idx| {
                 let d = idx & ((1usize << cfg.log_d) - 1);
                 let row = idx >> cfg.log_d;
                 let w_slot = match g_idx {
-                    0 => row >> 4,                       // `t: 4, slot: 6` -> `slot`
-                    1 => row >> 8,                       // `h: 4, t: 4, gk: 6` -> `gk`
-                    _ => (row & 15) + ((row >> 8) << 4), // `hslot: 4, t: 4, q: 3` -> `hslot + (q << 4)`
+                    0 => row >> 4,
+                    1 => row >> 8,
+                    _ => (row & 15) + ((row >> 8) << 4),
                 };
-                Ext4::from_bb(bb_from_i64(
+                Ext10::from_bb(bb_from_i64(
                     weights.read_i64(cfg.wst_gain, d + (w_slot << cfg.log_d)),
                 ))
             })
             .collect();
-        let (prf, rho, ch, _u_r, w_at_r, term) = prove_gmask_einsum_par_ext4(
-            &uq9_ext, &wgain_ext, mf, 0, &z_full, &gmask, spec, &mut tr,
-        );
-        tr.absorb_ext4(b"rmsg_wr", w_at_r);
-        let w_pt = match g_idx {
-            0 => concat_pts(&[&ch[..10], &ch[14..20]]),
-            1 => concat_pts(&[&ch[..7], &ch[15..21]]),
-            _ => concat_pts(&[&ch[..8], &ch[8..12], &ch[16..19]]),
-        };
-        weight_claims.push(PublicWeightClaim24L::point_eval(cfg.wst_gain, w_pt, w_at_r));
-        let u_ev = push_eval(
-            3,
-            b + RGRP_UQ9,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_full, &ch).mul(u_ev).mul(w_at_r)),
-        ));
-        weight_matmul_proofs.push(SecPubWeightEinSumOpening {
-            prf,
-            weight_at_r: w_at_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: uq9_ext,
+            right_tab: wgain_ext,
+            mu_s: mf,
+            kappa: 0,
+            z_s: z_full.clone(),
+            spec_name: spec.to_string(),
         });
+        let wst_gain = cfg.wst_gain;
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_YOUT,
+                z_full.clone(),
+                y_ev,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_RY,
+                z_full.clone(),
+                ry_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                right_at_r: w_at_r,
+                term,
+                ..
+            } = sol;
+            let w_pt = match g_idx {
+                0 => concat_pts(&[&ch[..10], &ch[14..20]]),
+                1 => concat_pts(&[&ch[..7], &ch[15..21]]),
+                _ => concat_pts(&[&ch[..8], &ch[8..12], &ch[16..19]]),
+            };
+            tc.weight_claims
+                .push(PublicWeightClaim24L::point_eval(wst_gain, w_pt, w_at_r));
+            let u_ev = tc.push_term_eval(&mats_all, 3, b + RGRP_UQ9, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, spec, &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_full, &ch).mul(u_ev).mul(w_at_r)),
+            ));
+            tc.weight_matmul_proofs.push(SecPubWeightEinSumOpening {
+                prf,
+                weight_at_r: w_at_r,
+            });
+        }));
     }
 
-    // Step C: `pub_ind_proofs` (public indicator zerochecks, RoPE, & `DIFF_NORM`):
-    // Helper closure for `Wit * PubInd == claim`:
-    let prove_wit_pub = |spec: &str,
-                         wit_mat: usize,
-                         wit_st: usize,
-                         wit_override: Option<Vec<Ext4>>,
-                         wit_pt_map: Option<WitPtMapFn>,
-                         pub_vec: Vec<Ext4>,
-                         z_s: Vec<Ext4>,
-                         tr_ref: &mut CShakeTranscript,
-                         lin_evs: &mut Vec<Ext4>,
-                         onl_cl: &mut [Vec<JointLinearClaimExt4>; 4],
-                         pi_out: &mut Vec<BlindedEinSumExt4Proof>| {
+    // Step D: `16` `pub_ind_proofs`:
+    type ExtraPiFn = Box<dyn FnOnce(&[Ext10], Ext10, &mut TermProveCtx) + 'static>;
+    let mut enqueue_wit_pub = |spec: &'static str,
+                               init_claims: Vec<(usize, usize, Vec<Ext10>, Ext10)>,
+                               wit_mat: usize,
+                               wit_st: usize,
+                               wit_override: Option<Vec<Ext10>>,
+                               wit_pt_map: Option<WitPtMapFn>,
+                               pub_vec: Vec<Ext10>,
+                               z_s: Vec<Ext10>,
+                               extra_after: Option<ExtraPiFn>| {
         let m = z_s.len();
-        let w_ext: Vec<Ext4> = wit_override.unwrap_or_else(|| {
+        let w_ext: Vec<Ext10> = wit_override.unwrap_or_else(|| {
             mats_all[wit_mat][wit_st]
                 .par_iter()
-                .map(|&v| Ext4::from_bb(v))
+                .map(|&v| Ext10::from_bb(v))
                 .collect()
         });
-        let (prf, rho, ch, w_at_r, p_at_r, term) =
-            prove_gmask_einsum_par_ext4(&w_ext, &pub_vec, m, 0, &z_s, &gmask, spec, tr_ref);
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        onl_cl[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        let scale = eq_mle_ext4(&z_s, &ch).mul(p_at_r);
-        let mapped_pt = wit_pt_map.map_or_else(|| ch.clone(), |f| f(&ch));
-        if wit_mat == 2 && wit_st < 999 {
-            onl_cl[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                vec![LinearTermExt4::PointEval {
-                    subtable: wit_st,
-                    point: mapped_pt,
-                    weight: scale,
-                }],
-                gm_limb_ids,
-                &w_at,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: w_ext,
+            right_tab: pub_vec,
+            mu_s: m,
+            kappa: 0,
+            z_s: z_s.clone(),
+            spec_name: spec.to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            for (cm, cs, cpt, cev) in init_claims {
+                tc.online_claims[cm].push(JointLinearClaimExt10::point_eval(cs, cpt, cev));
+            }
+            let SolvedEinSumExt10 {
+                prf,
                 rho,
+                challenges: ch,
+                left_at_r: w_at_r,
+                right_at_r: p_at_r,
                 term,
-            ));
-        } else if wit_st < 999 {
-            let wev = push_eval(wit_mat, wit_st, mapped_pt, tr_ref, lin_evs, onl_cl);
-            let _ = w_at_r;
-            onl_cl[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                Vec::new(),
+            } = sol;
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, spec, &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
                 gm_limb_ids,
-                &w_at,
-                rho,
-                term.sub(scale.mul(wev)),
+                &w_sum,
+                prf.gmask_sum,
             ));
-        } else {
-            // Custom linear expression discharged by caller using `w_at_r`!
-            tr_ref.absorb_ext4(b"pi_wr", w_at_r);
-            lin_evs.push(w_at_r);
-            onl_cl[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                Vec::new(),
-                gm_limb_ids,
-                &w_at,
-                rho,
-                term.sub(scale.mul(w_at_r)),
-            ));
-        }
-        pi_out.push(prf);
-        ch
+            let scale = eq_mle_ext10(&z_s, &ch).mul(p_at_r);
+            let mapped_pt = wit_pt_map.map_or_else(|| ch.clone(), |f| f(&ch));
+            if wit_mat == 2 && wit_st < 999 {
+                tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    vec![LinearTermExt10::PointEval {
+                        subtable: wit_st,
+                        point: mapped_pt,
+                        weight: scale,
+                    }],
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term,
+                ));
+            } else if wit_st < 999 {
+                let wev = tc.push_term_eval(&mats_all, wit_mat, wit_st, mapped_pt);
+                tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    Vec::new(),
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term.sub(scale.mul(wev)),
+                ));
+            } else {
+                tc.term_evs.push(w_at_r);
+                tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                    Vec::new(),
+                    gm_limb_ids,
+                    &w_at,
+                    rho,
+                    term.sub(scale.mul(w_at_r)),
+                ));
+            }
+            if let Some(f_extra) = extra_after {
+                f_extra(&ch, w_at_r, tc);
+            }
+            tc.pub_ind_proofs.push(prf);
+        }));
     };
 
-    // Build 17-bit GDN triangular masks `[h: 16, i: 16, j: 16, g: 32]`:
-    let mut bad_gamma = vec![Ext4::ZERO; 1 << 17];
-    let mut bad_lwy = vec![Ext4::ZERO; 1 << 17];
-    let mut bad_awy = vec![Ext4::ZERO; 1 << 17];
+    let mut bad_gamma = vec![Ext10::ZERO; 1 << 17];
+    let mut bad_lwy = vec![Ext10::ZERO; 1 << 17];
+    let mut bad_awy = vec![Ext10::ZERO; 1 << 17];
     for g in 0..32 {
         for j in 0..16 {
             for i in 0..16 {
@@ -6428,468 +5130,375 @@ fn prove_full_24l_qwen35_turn_inner(
                 for h in 0..16 {
                     let idx = h + (i << 4) + (j << 8) + (g << 12);
                     if !ge {
-                        bad_gamma[idx] = Ext4::ONE;
-                        bad_awy[idx] = Ext4::ONE;
+                        bad_gamma[idx] = Ext10::ONE;
+                        bad_awy[idx] = Ext10::ONE;
                     }
                     if !gt {
-                        bad_lwy[idx] = Ext4::ONE;
+                        bad_lwy[idx] = Ext10::ONE;
                     }
                 }
             }
         }
     }
-    let z_g1 = tr.squeeze_ext4_vec(b"pi_zg1", 17, true);
-    prove_wit_pub(
+    let z_g1 = z_tr.squeeze_ext10_vec(b"pi_zg1", 17, true);
+    enqueue_wit_pub(
         "pi_gdn_gamma_zc",
+        Vec::new(),
         0,
         M0_GAMMA,
         None,
         None,
         bad_gamma,
         z_g1,
-        &mut tr,
-        &mut linear_point_evals,
-        &mut online_claims,
-        &mut pub_ind_proofs,
+        None,
     );
-    let z_g2 = tr.squeeze_ext4_vec(b"pi_zg2", 17, true);
-    prove_wit_pub(
+    let z_g2 = z_tr.squeeze_ext10_vec(b"pi_zg2", 17, true);
+    enqueue_wit_pub(
         "pi_gdn_lwy_slt",
+        Vec::new(),
         0,
         M0_L_WY,
         None,
         None,
         bad_lwy,
         z_g2,
-        &mut tr,
-        &mut linear_point_evals,
-        &mut online_claims,
-        &mut pub_ind_proofs,
+        None,
     );
-    let z_g3 = tr.squeeze_ext4_vec(b"pi_zg3", 17, true);
-    prove_wit_pub(
+    let z_g3 = z_tr.squeeze_ext10_vec(b"pi_zg3", 17, true);
+    enqueue_wit_pub(
         "pi_gdn_awy_ut",
+        Vec::new(),
         0,
         M0_A_WY,
         None,
         None,
         bad_awy,
         z_g3,
-        &mut tr,
-        &mut linear_point_evals,
-        &mut online_claims,
-        &mut pub_ind_proofs,
+        None,
     );
 
-    // GQA Q-RoPE (`[dh: 256, hq: 8, t: 16, q: 8]` = `18` vars) & K-RoPE (`[dh: 256, hkv: 2, t: 16, q: 8]` = `16` vars):
     {
-        let z_rq = tr.squeeze_ext4_vec(b"rope_zq", 18, true);
-        let _ = push_eval(
-            1,
-            M1_QH_R,
-            z_rq.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_REM_ROPE_Q,
-            z_rq.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let z_rq = z_tr.squeeze_ext10_vec(b"rope_zq", 18, true);
+        let qhr_ev = eval_init(1, M1_QH_R, &z_rq, &mut init_evs);
+        let rrq_ev = eval_init(1, M1_REM_ROPE_Q, &z_rq, &mut init_evs);
         let b2 = 2 * RGRP_STRIDE;
-        let qnorm_18: Vec<Ext4> = (0..(1 << 18))
+        let qnorm_18: Vec<Ext10> = (0..(1 << 18))
             .map(|idx| {
                 let dh = idx & 255;
                 let hq = (idx >> 8) & 7;
                 let t = (idx >> 11) & 15;
                 let q = idx >> 15;
-                Ext4::from_bb(m3[b2 + RGRP_YOUT][dh + (hq << 8) + (t << 12) + (q << 16)])
+                Ext10::from_bb(m3[b2 + RGRP_YOUT][dh + (hq << 8) + (t << 12) + (q << 16)])
             })
             .collect();
-        let qswap_18: Vec<Ext4> = (0..(1 << 18)).map(|idx| qnorm_18[idx ^ 32]).collect();
-        let rdiag_18: Vec<Ext4> = (0..(1 << 18))
+        let qswap_18: Vec<Ext10> = (0..(1 << 18)).map(|idx| qnorm_18[idx ^ 32]).collect();
+        let rdiag_18: Vec<Ext10> = (0..(1 << 18))
             .map(|idx| {
                 let dh = idx & 255;
                 let t = (idx >> 11) & 15;
                 let q = idx >> 15;
                 if q < 6 {
-                    Ext4::from_bb(luts.rope_diag_bb[dh + (t << 8)])
+                    Ext10::from_bb(luts.rope_diag_bb[dh + (t << 8)])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let rcross_18: Vec<Ext4> = (0..(1 << 18))
+        let rcross_18: Vec<Ext10> = (0..(1 << 18))
             .map(|idx| {
                 let dh = idx & 255;
                 let t = (idx >> 11) & 15;
                 let q = idx >> 15;
                 if q < 6 {
-                    Ext4::from_bb(luts.rope_cross_bb[dh + (t << 8)])
+                    Ext10::from_bb(luts.rope_cross_bb[dh + (t << 8)])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        // Record the unmasked partial claims of `diag` and `cross` so `diag + cross == 2048 * QH_R + REM_ROPE_Q - 1024 * act_gqa`!
-        let eq_zrq = build_eq_table_lsb_ext4(&z_rq);
-        let cl_qd: Ext4 = (0..(1 << 18))
+        let eq_zrq = build_eq_table_lsb_ext10(&z_rq);
+        let cl_qd: Ext10 = (0..(1 << 18))
             .into_par_iter()
             .map(|i| eq_zrq[i].mul(qnorm_18[i]).mul(rdiag_18[i]))
-            .reduce(|| Ext4::ZERO, |a, b| a.add(b));
-        tr.absorb_ext4(b"rope_q_cd", cl_qd);
-        linear_point_evals.push(cl_qd);
-        fn map_q18_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+            .reduce(|| Ext10::ZERO, |a, b| a.add(b));
+        init_evs.push(cl_qd);
+        fn map_q18_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..8],
                 &ch[8..11],
-                &[Ext4::ZERO],
+                &[Ext10::ZERO],
                 &ch[11..15],
                 &ch[15..18],
             ])
         }
-        fn map_q18_swap_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+        fn map_q18_swap_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..5],
-                &[Ext4::ONE.sub(ch[5])],
+                &[Ext10::ONE.sub(ch[5])],
                 &ch[6..8],
                 &ch[8..11],
-                &[Ext4::ZERO],
+                &[Ext10::ZERO],
                 &ch[11..15],
                 &ch[15..18],
             ])
         }
-        prove_wit_pub(
+        enqueue_wit_pub(
             "pi_gqa_rope_q_diag",
+            vec![
+                (1, M1_QH_R, z_rq.clone(), qhr_ev),
+                (1, M1_REM_ROPE_Q, z_rq.clone(), rrq_ev),
+            ],
             3,
             b2 + RGRP_YOUT,
             Some(qnorm_18),
             Some(map_q18_to_rms),
             rdiag_18,
             z_rq.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
-        prove_wit_pub(
+        enqueue_wit_pub(
             "pi_gqa_rope_q_cross",
+            Vec::new(),
             3,
             b2 + RGRP_YOUT,
             Some(qswap_18),
             Some(map_q18_swap_to_rms),
             rcross_18,
             z_rq,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
 
-        // K-RoPE (`16` vars `[dh: 256, hkv: 2, t: 16, q: 8]` -> `hslot = 8 + hkv = [hkv, 0, 0, 1]`!):
-        let z_rk = tr.squeeze_ext4_vec(b"rope_zk", 16, true);
-        let _ = push_eval(
-            1,
-            M1_KH_R,
-            z_rk.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_REM_ROPE_K,
-            z_rk.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let knorm_16: Vec<Ext4> = (0..(1 << 16))
+        let z_rk = z_tr.squeeze_ext10_vec(b"rope_zk", 16, true);
+        let khr_ev = eval_init(1, M1_KH_R, &z_rk, &mut init_evs);
+        let rrk_ev = eval_init(1, M1_REM_ROPE_K, &z_rk, &mut init_evs);
+        let knorm_16: Vec<Ext10> = (0..(1 << 16))
             .map(|idx| {
                 let dh = idx & 255;
                 let hk = (idx >> 8) & 1;
                 let t = (idx >> 9) & 15;
                 let q = idx >> 13;
-                Ext4::from_bb(m3[b2 + RGRP_YOUT][dh + ((8 + hk) << 8) + (t << 12) + (q << 16)])
+                Ext10::from_bb(m3[b2 + RGRP_YOUT][dh + ((8 + hk) << 8) + (t << 12) + (q << 16)])
             })
             .collect();
-        let kswap_16: Vec<Ext4> = (0..(1 << 16)).map(|idx| knorm_16[idx ^ 32]).collect();
-        let rdiag_16: Vec<Ext4> = (0..(1 << 16))
+        let kswap_16: Vec<Ext10> = (0..(1 << 16)).map(|idx| knorm_16[idx ^ 32]).collect();
+        let rdiag_16: Vec<Ext10> = (0..(1 << 16))
             .map(|idx| {
                 let dh = idx & 255;
                 let t = (idx >> 9) & 15;
                 let q = idx >> 13;
                 if q < 6 {
-                    Ext4::from_bb(luts.rope_diag_bb[dh + (t << 8)])
+                    Ext10::from_bb(luts.rope_diag_bb[dh + (t << 8)])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let rcross_16: Vec<Ext4> = (0..(1 << 16))
+        let rcross_16: Vec<Ext10> = (0..(1 << 16))
             .map(|idx| {
                 let dh = idx & 255;
                 let t = (idx >> 9) & 15;
                 let q = idx >> 13;
                 if q < 6 {
-                    Ext4::from_bb(luts.rope_cross_bb[dh + (t << 8)])
+                    Ext10::from_bb(luts.rope_cross_bb[dh + (t << 8)])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let eq_zrk = build_eq_table_lsb_ext4(&z_rk);
-        let cl_kd: Ext4 = (0..(1 << 16))
+        let eq_zrk = build_eq_table_lsb_ext10(&z_rk);
+        let cl_kd: Ext10 = (0..(1 << 16))
             .into_par_iter()
             .map(|i| eq_zrk[i].mul(knorm_16[i]).mul(rdiag_16[i]))
-            .reduce(|| Ext4::ZERO, |a, b| a.add(b));
-        tr.absorb_ext4(b"rope_k_cd", cl_kd);
-        linear_point_evals.push(cl_kd);
-        fn map_k16_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+            .reduce(|| Ext10::ZERO, |a, b| a.add(b));
+        init_evs.push(cl_kd);
+        fn map_k16_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..8],
-                &[ch[8], Ext4::ZERO, Ext4::ZERO, Ext4::ONE],
+                &[ch[8], Ext10::ZERO, Ext10::ZERO, Ext10::ONE],
                 &ch[9..13],
                 &ch[13..16],
             ])
         }
-        fn map_k16_swap_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+        fn map_k16_swap_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..5],
-                &[Ext4::ONE.sub(ch[5])],
+                &[Ext10::ONE.sub(ch[5])],
                 &ch[6..8],
-                &[ch[8], Ext4::ZERO, Ext4::ZERO, Ext4::ONE],
+                &[ch[8], Ext10::ZERO, Ext10::ZERO, Ext10::ONE],
                 &ch[9..13],
                 &ch[13..16],
             ])
         }
-        prove_wit_pub(
+        enqueue_wit_pub(
             "pi_gqa_rope_k_diag",
+            vec![
+                (1, M1_KH_R, z_rk.clone(), khr_ev),
+                (1, M1_REM_ROPE_K, z_rk.clone(), rrk_ev),
+            ],
             3,
             b2 + RGRP_YOUT,
             Some(knorm_16),
             Some(map_k16_to_rms),
             rdiag_16,
             z_rk.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
-        prove_wit_pub(
+        enqueue_wit_pub(
             "pi_gqa_rope_k_cross",
+            Vec::new(),
             3,
             b2 + RGRP_YOUT,
             Some(kswap_16),
             Some(map_k16_swap_to_rms),
             rcross_16,
             z_rk,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
     }
 
-    // GQA 14-bit causal indicator checks `[tj: 16, ti: 16, hq: 8, q: 8]`:
     {
-        let mut caus_ind = vec![Ext4::ZERO; 1 << 14];
-        let mut non_caus = vec![Ext4::ZERO; 1 << 14];
+        let mut caus_ind = vec![Ext10::ZERO; 1 << 14];
+        let mut non_caus = vec![Ext10::ZERO; 1 << 14];
         for q in 0..8 {
             for hq in 0..8 {
                 for ti in 0..16 {
                     for tj in 0..16 {
                         let idx = tj + (ti << 4) + (hq << 8) + (q << 11);
                         if q < 6 && tj <= ti {
-                            caus_ind[idx] = Ext4::ONE;
+                            caus_ind[idx] = Ext10::ONE;
                         } else {
-                            non_caus[idx] = Ext4::ONE;
+                            non_caus[idx] = Ext10::ONE;
                         }
                     }
                 }
             }
         }
-        let zc1 = tr.squeeze_ext4_vec(b"gqa_zc1", 14, true);
-        prove_wit_pub(
+        let zc1 = z_tr.squeeze_ext10_vec(b"gqa_zc1", 14, true);
+        enqueue_wit_pub(
             "pi_gqa_sc_caus",
+            Vec::new(),
             1,
             M1_SC_Q8,
             None,
             None,
             non_caus.clone(),
             zc1,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
-        let zc2 = tr.squeeze_ext4_vec(b"gqa_zc2", 14, true);
-        prove_wit_pub(
+        let zc2 = z_tr.squeeze_ext10_vec(b"gqa_zc2", 14, true);
+        enqueue_wit_pub(
             "pi_gqa_sel_caus",
+            Vec::new(),
             1,
             M1_SEL_MAX,
             None,
             None,
             non_caus.clone(),
             zc2,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
 
-        // `I_caus * (M_MAX - SC_Q8) == U_SM`:
-        let zc3 = tr.squeeze_ext4_vec(b"gqa_zc3", 14, true);
-        let _ = push_eval(
-            1,
-            M1_U_SM,
-            zc3.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let diff_msc: Vec<Ext4> = (0..(1 << 14))
-            .map(|idx| {
-                let m_v = m1[M1_M_MAX][idx >> 4];
-                Ext4::from_bb(bsub(m_v, m1[M1_SC_Q8][idx]))
-            })
+        let zc3 = z_tr.squeeze_ext10_vec(b"gqa_zc3", 14, true);
+        let usm_ev = eval_init(1, M1_U_SM, &zc3, &mut init_evs);
+        let diff_msc: Vec<Ext10> = (0..(1 << 14))
+            .map(|idx| Ext10::from_bb(bsub(m1[M1_M_MAX][idx >> 4], m1[M1_SC_Q8][idx])))
             .collect();
-        let ch3 = prove_wit_pub(
+        enqueue_wit_pub(
             "pi_gqa_usm_caus",
+            vec![(1, M1_U_SM, zc3.clone(), usm_ev)],
             1,
             999,
             Some(diff_msc),
             None,
             caus_ind.clone(),
             zc3,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            Some(Box::new(|ch3, wr3, tc| {
+                tc.online_claims[1].push(JointLinearClaimExt10 {
+                    terms: vec![
+                        LinearTermExt10::PointEval {
+                            subtable: M1_M_MAX,
+                            point: ch3[4..].to_vec(),
+                            weight: Ext10::ONE,
+                        },
+                        LinearTermExt10::PointEval {
+                            subtable: M1_SC_Q8,
+                            point: ch3.to_vec(),
+                            weight: Ext10::ONE.neg(),
+                        },
+                    ],
+                    rhs: wr3,
+                });
+            })),
         );
-        let wr3 = *linear_point_evals.last().unwrap();
-        online_claims[1].push(JointLinearClaimExt4 {
-            terms: vec![
-                LinearTermExt4::PointEval {
-                    subtable: M1_M_MAX,
-                    point: ch3[4..].to_vec(),
-                    weight: Ext4::ONE,
-                },
-                LinearTermExt4::PointEval {
-                    subtable: M1_SC_Q8,
-                    point: ch3,
-                    weight: Ext4::ONE.neg(),
-                },
-            ],
-            rhs: wr3,
-        });
 
-        // `I_caus * E_SM_RAW == E_SM`:
-        let zc4 = tr.squeeze_ext4_vec(b"gqa_zc4", 14, true);
-        let _ = push_eval(
-            1,
-            M1_E_SM,
-            zc4.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        prove_wit_pub(
+        let zc4 = z_tr.squeeze_ext10_vec(b"gqa_zc4", 14, true);
+        let esm_ev = eval_init(1, M1_E_SM, &zc4, &mut init_evs);
+        enqueue_wit_pub(
             "pi_gqa_esm_caus",
+            vec![(1, M1_E_SM, zc4.clone(), esm_ev)],
             1,
             M1_E_SM_RAW,
             None,
             None,
             caus_ind.clone(),
             zc4,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
 
-        // `(1 - I_caus) * P_SM == 0`:
-        let zc5 = tr.squeeze_ext4_vec(b"gqa_zc5", 14, true);
-        prove_wit_pub(
+        let zc5 = z_tr.squeeze_ext10_vec(b"gqa_zc5", 14, true);
+        enqueue_wit_pub(
             "pi_gqa_psm_caus",
+            Vec::new(),
             1,
             M1_P_SM,
             None,
             None,
             non_caus,
             zc5,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            None,
         );
 
-        // `I_caus * (Z_SM - 1 - REM_PSM) == DIFF_PSM`:
-        let zc6 = tr.squeeze_ext4_vec(b"gqa_zc6", 14, true);
-        let _ = push_eval(
-            1,
-            M1_DIFF_PSM,
-            zc6.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let diff_zrem: Vec<Ext4> = (0..(1 << 14))
-            .map(|idx| {
-                let zv = m1[M1_Z_SM][idx >> 4];
-                Ext4::from_bb(bsub(bsub(zv, 1), m1[M1_REM_PSM][idx]))
-            })
+        let zc6 = z_tr.squeeze_ext10_vec(b"gqa_zc6", 14, true);
+        let dpsm_ev = eval_init(1, M1_DIFF_PSM, &zc6, &mut init_evs);
+        let diff_zrem: Vec<Ext10> = (0..(1 << 14))
+            .map(|idx| Ext10::from_bb(bsub(bsub(m1[M1_Z_SM][idx >> 4], 1), m1[M1_REM_PSM][idx])))
             .collect();
-        let ch6 = prove_wit_pub(
+        enqueue_wit_pub(
             "pi_gqa_dpsm_caus",
+            vec![(1, M1_DIFF_PSM, zc6.clone(), dpsm_ev)],
             1,
             999,
             Some(diff_zrem),
             None,
             caus_ind,
             zc6,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            Some(Box::new(|ch6, wr6, tc| {
+                tc.online_claims[1].push(JointLinearClaimExt10 {
+                    terms: vec![
+                        LinearTermExt10::PointEval {
+                            subtable: M1_Z_SM,
+                            point: ch6[4..].to_vec(),
+                            weight: Ext10::ONE,
+                        },
+                        LinearTermExt10::PointEval {
+                            subtable: M1_REM_PSM,
+                            point: ch6.to_vec(),
+                            weight: Ext10::ONE.neg(),
+                        },
+                    ],
+                    rhs: wr6.add(Ext10::ONE),
+                });
+            })),
         );
-        let wr6 = *linear_point_evals.last().unwrap();
-        online_claims[1].push(JointLinearClaimExt4 {
-            terms: vec![
-                LinearTermExt4::PointEval {
-                    subtable: M1_Z_SM,
-                    point: ch6[4..].to_vec(),
-                    weight: Ext4::ONE,
-                },
-                LinearTermExt4::PointEval {
-                    subtable: M1_REM_PSM,
-                    point: ch6,
-                    weight: Ext4::ONE.neg(),
-                },
-            ],
-            rhs: wr6.add(Ext4::ONE),
-        });
     }
 
-    // `pi_rms{0,1,2}_dnorm`: `act_row(row) * (POW4 - 1 - RNORM) == DIFF_NORM`:
     for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
         let spec = ["pi_rms0_dnorm", "pi_rms1_dnorm", "pi_rms2_dnorm"][g_idx];
         let b = cfg.grp * RGRP_STRIDE;
         let mr = cfg.m_row;
-        let zr = tr.squeeze_ext4_vec(b"rmsdn_zr", mr, true);
-        let _ = push_eval(
-            3,
-            b + RGRP_DIFF_NORM,
-            zr.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let act_vec: Vec<Ext4> = (0..(1usize << mr))
+        let zr = z_tr.squeeze_ext10_vec(b"rmsdn_zr", mr, true);
+        let dn_ev = eval_init(3, b + RGRP_DIFF_NORM, &zr, &mut init_evs);
+        let act_vec: Vec<Ext10> = (0..(1usize << mr))
             .map(|row| {
                 let active = match g_idx {
                     0 => {
@@ -6900,80 +5509,65 @@ fn prove_full_24l_qwen35_turn_inner(
                     _ => (row & 15) < 10 && (row >> 8) < 6,
                 };
                 if active {
-                    Ext4::ONE
+                    Ext10::ONE
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let diff_p4: Vec<Ext4> = (0..(1usize << mr))
+        let diff_p4: Vec<Ext10> = (0..(1usize << mr))
             .map(|row| {
-                let p4 = m3[b + RGRP_POW4][row];
-                let rn = m3[b + RGRP_RNORM][row];
-                Ext4::from_bb(bsub(bsub(p4, 1), rn))
+                Ext10::from_bb(bsub(
+                    bsub(m3[b + RGRP_POW4][row], 1),
+                    m3[b + RGRP_RNORM][row],
+                ))
             })
             .collect();
-        let chr = prove_wit_pub(
+        enqueue_wit_pub(
             spec,
+            vec![(3, b + RGRP_DIFF_NORM, zr.clone(), dn_ev)],
             3,
             999,
             Some(diff_p4),
             None,
             act_vec,
             zr,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-            &mut pub_ind_proofs,
+            Some(Box::new(move |chr, wr, tc| {
+                tc.online_claims[3].push(JointLinearClaimExt10 {
+                    terms: vec![
+                        LinearTermExt10::PointEval {
+                            subtable: b + RGRP_POW4,
+                            point: chr.to_vec(),
+                            weight: Ext10::ONE,
+                        },
+                        LinearTermExt10::PointEval {
+                            subtable: b + RGRP_RNORM,
+                            point: chr.to_vec(),
+                            weight: Ext10::ONE.neg(),
+                        },
+                    ],
+                    rhs: wr.add(Ext10::ONE),
+                });
+            })),
         );
-        let wr = *linear_point_evals.last().unwrap();
-        online_claims[3].push(JointLinearClaimExt4 {
-            terms: vec![
-                LinearTermExt4::PointEval {
-                    subtable: b + RGRP_POW4,
-                    point: chr.clone(),
-                    weight: Ext4::ONE,
-                },
-                LinearTermExt4::PointEval {
-                    subtable: b + RGRP_RNORM,
-                    point: chr,
-                    weight: Ext4::ONE.neg(),
-                },
-            ],
-            rhs: wr.add(Ext4::ONE),
-        });
     }
 
-    // Step D: `sec_sec_proofs` (all witness × witness bilinear contractions across GDN, GQA, MLP, & RMSNorm):
-    // 1. `ss_gdn_gamma_rec`: `GAMMA_PREV[h, i, j, g] * ALPHA_Q12[h, i, g] == 4096 * (GAMMA - 512 * I_diag) + REM_GAMMA - 2048 * I_gt`
+    // Step E: `29` `sec_sec_proofs`:
+    // 1. `ss_gdn_gamma_rec`:
     {
-        let z17 = tr.squeeze_ext4_vec(b"gmrec_z", 17, true);
-        let _ = push_eval(
-            0,
-            M0_GAMMA,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_GAMMA,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let mut g_prev = vec![Ext4::ZERO; 1 << 17];
-        let mut a_lift = vec![Ext4::ZERO; 1 << 17];
+        let z17 = z_tr.squeeze_ext10_vec(b"gmrec_z", 17, true);
+        let gm_ev0 = eval_init(0, M0_GAMMA, &z17, &mut init_evs);
+        let rgm_ev0 = eval_init(0, M0_REM_GAMMA, &z17, &mut init_evs);
+        let mut g_prev = vec![Ext10::ZERO; 1 << 17];
+        let mut a_lift = vec![Ext10::ZERO; 1 << 17];
         for g in 0..GDN_PAD {
             for j in 0..16 {
                 for i in 0..16 {
                     for h in 0..16 {
                         let idx = h + (i << 4) + (j << 8) + (g << 12);
-                        a_lift[idx] = Ext4::from_bb(m0[M0_ALPHA_Q12][h + (i << 4) + (g << 8)]);
+                        a_lift[idx] = Ext10::from_bb(m0[M0_ALPHA_Q12][h + (i << 4) + (g << 8)]);
                         if i > j {
-                            g_prev[idx] = Ext4::from_bb(
+                            g_prev[idx] = Ext10::from_bb(
                                 m0[M0_GAMMA][h + ((i - 1) << 4) + (j << 8) + (g << 12)],
                             );
                         }
@@ -6981,96 +5575,95 @@ fn prove_full_24l_qwen35_turn_inner(
                 }
             }
         }
-        let (prf, rho, ch, gp_at_r, al_at_r, term) = prove_gmask_einsum_par_ext4(
-            &g_prev,
-            &a_lift,
-            17,
-            0,
-            &z17,
-            &gmask,
-            "ss_gdn_gamma_rec",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", gp_at_r);
-        let _ = al_at_r;
-        // Discharge `gp_at_r = GAMMA_PREV(ch)` (`M0_GAMMA` is already 0 on `g >= 18` via `pi_gdn_gamma_zc`!):
-        let eq_i = build_eq_table_lsb_ext4(&ch[4..8]);
-        let eq_j = build_eq_table_lsb_ext4(&ch[8..12]);
-        let mut terms_gp = Vec::with_capacity(120);
-        for (j, &eq_j_val) in eq_j.iter().enumerate() {
-            for ip in j..15 {
-                let wt = eq_i[ip + 1].mul(eq_j_val);
-                terms_gp.push(LinearTermExt4::PointEval {
-                    subtable: M0_GAMMA,
-                    point: concat_pts(&[
-                        &ch[..4],
-                        &bits_to_ext4(ip, 4),
-                        &bits_to_ext4(j, 4),
-                        &ch[12..17],
-                    ]),
-                    weight: wt,
-                });
+        ein_inputs.push(EinSumProverInput {
+            left_tab: g_prev,
+            right_tab: a_lift,
+            mu_s: 17,
+            kappa: 0,
+            z_s: z17.clone(),
+            spec_name: "ss_gdn_gamma_rec".to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_GAMMA,
+                z17.clone(),
+                gm_ev0,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_GAMMA,
+                z17.clone(),
+                rgm_ev0,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: gp_at_r,
+                term,
+                ..
+            } = sol;
+            let eq_i = build_eq_table_lsb_ext10(&ch[4..8]);
+            let eq_j = build_eq_table_lsb_ext10(&ch[8..12]);
+            let mut terms_gp = Vec::with_capacity(120);
+            for (j, &eq_j_val) in eq_j.iter().enumerate() {
+                for ip in j..15 {
+                    terms_gp.push(LinearTermExt10::PointEval {
+                        subtable: M0_GAMMA,
+                        point: concat_pts(&[
+                            &ch[..4],
+                            &bits_to_ext10(ip, 4),
+                            &bits_to_ext10(j, 4),
+                            &ch[12..17],
+                        ]),
+                        weight: eq_i[ip + 1].mul(eq_j_val),
+                    });
+                }
             }
-        }
-        online_claims[0].push(JointLinearClaimExt4 {
-            terms: terms_gp,
-            rhs: gp_at_r,
-        });
-        let al_ev = push_eval(
-            0,
-            M0_ALPHA_Q12,
-            concat_pts(&[&ch[..8], &ch[12..17]]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_gamma_rec", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(gp_at_r).mul(al_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: gp_at_r,
-        });
+            tc.online_claims[0].push(JointLinearClaimExt10 {
+                terms: terms_gp,
+                rhs: gp_at_r,
+            });
+            let al_ev = tc.push_term_eval(
+                &mats_all,
+                0,
+                M0_ALPHA_Q12,
+                concat_pts(&[&ch[..8], &ch[12..17]]),
+            );
+            let (w_sum, w_at) =
+                GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_gamma_rec", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z17, &ch).mul(gp_at_r).mul(al_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: gp_at_r,
+            });
+        }));
     }
 
-    // 2. `ss_gdn_dkk` (`k_n[i] @ k_n[j] = 512 * DKK + REM_DKK - 256 * act_gdn(g)`, `mu_s = 9` `(h:4, g:5)`, `kappa = 7` `d`):
+    // 2. `ss_gdn_dkk`:
     {
-        let z_h = tr.squeeze_ext4_vec(b"dkk_zh", 4, true);
-        let z_i = tr.squeeze_ext4_vec(b"dkk_zi", 4, true);
-        let z_j = tr.squeeze_ext4_vec(b"dkk_zj", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"dkk_zg", 5, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"dkk_zh", 4, true);
+        let z_i = z_tr.squeeze_ext10_vec(b"dkk_zi", 4, true);
+        let z_j = z_tr.squeeze_ext10_vec(b"dkk_zj", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"dkk_zg", 5, true);
         let pt17 = concat_pts(&[&z_h, &z_i, &z_j, &z_g]);
-        let _ = push_eval(
-            0,
-            M0_DKK,
-            pt17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_DKK,
-            pt17,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let dkk_ev = eval_init(0, M0_DKK, &pt17, &mut init_evs);
+        let rdkk_ev = eval_init(0, M0_REM_DKK, &pt17, &mut init_evs);
 
-        let eq_i = build_eq_table_lsb_ext4(&z_i);
-        let eq_j = build_eq_table_lsb_ext4(&z_j);
-        let mut kn_i = vec![Ext4::ZERO; 512 * 128];
-        let mut kn_j = vec![Ext4::ZERO; 512 * 128];
+        let eq_i = build_eq_table_lsb_ext10(&z_i);
+        let eq_j = build_eq_table_lsb_ext10(&z_j);
+        let mut kn_i = vec![Ext10::ZERO; 512 * 128];
+        let mut kn_j = vec![Ext10::ZERO; 512 * 128];
         let b1 = RGRP_STRIDE;
         for g in 0..NUM_GDN_LAYERS {
             let gk = 3 * g + 1;
@@ -7087,252 +5680,251 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (prf, rho, ch, l_r, _r_r, term) =
-            prove_gmask_einsum_par_ext4(&kn_i, &kn_j, 9, 7, &z_hg, &gmask, "ss_gdn_dkk", &mut tr);
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let (r_h, r_g, r_d) = (&ch[..4], &ch[4..9], &ch[9..16]);
-        let eq_rg = build_eq_table_lsb_ext4(r_g);
-        let mut t_i = Vec::with_capacity(18);
-        let mut t_j = Vec::with_capacity(18);
-        let mut r_val = Ext4::ZERO;
-        for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
-            let gk_bits = bits_to_ext4(3 * g + 1, 6);
-            let pti = concat_pts(&[r_d, r_h, &z_i, &gk_bits]);
-            let ptj = concat_pts(&[r_d, r_h, &z_j, &gk_bits]);
-            r_val = r_val.add(eq_rg_g.mul(mle_eval_bb_at_ext4(&m3[b1 + RGRP_YOUT], &ptj)));
-            t_i.push(LinearTermExt4::PointEval {
-                subtable: b1 + RGRP_YOUT,
-                point: pti,
-                weight: eq_rg_g,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: kn_i,
+            right_tab: kn_j,
+            mu_s: 9,
+            kappa: 7,
+            z_s: z_hg.clone(),
+            spec_name: "ss_gdn_dkk".to_string(),
+        });
+        let m3_ref = &m3;
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_DKK,
+                pt17.clone(),
+                dkk_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(M0_REM_DKK, pt17, rdkk_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let (r_h, r_g, r_d) = (&ch[..4], &ch[4..9], &ch[9..16]);
+            let eq_rg = build_eq_table_lsb_ext10(r_g);
+            let mut t_i = Vec::with_capacity(18);
+            let mut t_j = Vec::with_capacity(18);
+            let mut r_val = Ext10::ZERO;
+            for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
+                let gk_bits = bits_to_ext10(3 * g + 1, 6);
+                let pti = concat_pts(&[r_d, r_h, &z_i, &gk_bits]);
+                let ptj = concat_pts(&[r_d, r_h, &z_j, &gk_bits]);
+                r_val = r_val.add(eq_rg_g.mul(mle_eval_bb_at_ext10(&m3_ref[b1 + RGRP_YOUT], &ptj)));
+                t_i.push(LinearTermExt10::PointEval {
+                    subtable: b1 + RGRP_YOUT,
+                    point: pti,
+                    weight: eq_rg_g,
+                });
+                t_j.push(LinearTermExt10::PointEval {
+                    subtable: b1 + RGRP_YOUT,
+                    point: ptj,
+                    weight: eq_rg_g,
+                });
+            }
+            tc.term_evs.push(r_val);
+            tc.online_claims[3].push(JointLinearClaimExt10 {
+                terms: t_i,
+                rhs: l_r,
             });
-            t_j.push(LinearTermExt4::PointEval {
-                subtable: b1 + RGRP_YOUT,
-                point: ptj,
-                weight: eq_rg_g,
+            tc.online_claims[3].push(JointLinearClaimExt10 {
+                terms: t_j,
+                rhs: r_val,
             });
-        }
-        tr.absorb_ext4(b"dkk_rr", r_val);
-        linear_point_evals.push(r_val);
-        online_claims[3].push(JointLinearClaimExt4 {
-            terms: t_i,
-            rhs: l_r,
-        });
-        online_claims[3].push(JointLinearClaimExt4 {
-            terms: t_j,
-            rhs: r_val,
-        });
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_dkk", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch[..9]).mul(l_r).mul(r_val)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
-        });
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_dkk", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_hg, &ch[..9]).mul(l_r).mul(r_val)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 3. `ss_gdn_bg` (`BETA_Q10[h, i, g] * GAMMA[h, i, j, g] = 1024 * BG + REM_BG - 512 * act_gdn(g)`):
+    // 3. `ss_gdn_bg`:
     {
-        let z17 = tr.squeeze_ext4_vec(b"bg_z", 17, true);
-        let _ = push_eval(
-            0,
-            M0_BG,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_BG,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let b_lift: Vec<Ext4> = (0..(1 << 17))
+        let z17 = z_tr.squeeze_ext10_vec(b"bg_z", 17, true);
+        let bg_ev0 = eval_init(0, M0_BG, &z17, &mut init_evs);
+        let rbg_ev0 = eval_init(0, M0_REM_BG, &z17, &mut init_evs);
+        let b_lift: Vec<Ext10> = (0..(1 << 17))
             .map(|idx| {
                 let h = idx & 15;
                 let i = (idx >> 4) & 15;
                 let g = idx >> 12;
-                Ext4::from_bb(m0[M0_BETA_Q10][h + (i << 4) + (g << 8)])
+                Ext10::from_bb(m0[M0_BETA_Q10][h + (i << 4) + (g << 8)])
             })
             .collect();
-        let gm_ext: Vec<Ext4> = m0[M0_GAMMA].par_iter().map(|&v| Ext4::from_bb(v)).collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &b_lift,
-            &gm_ext,
-            17,
-            0,
-            &z17,
-            &gmask,
-            "ss_gdn_bg",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let b_ev = push_eval(
-            0,
-            M0_BETA_Q10,
-            concat_pts(&[&ch[..8], &ch[12..17]]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = b_ev;
-        let gm_ev = push_eval(
-            0,
-            M0_GAMMA,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_bg", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(l_r).mul(gm_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        let gm_ext: Vec<Ext10> = m0[M0_GAMMA]
+            .par_iter()
+            .map(|&v| Ext10::from_bb(v))
+            .collect();
+        ein_inputs.push(EinSumProverInput {
+            left_tab: b_lift,
+            right_tab: gm_ext,
+            mu_s: 17,
+            kappa: 0,
+            z_s: z17.clone(),
+            spec_name: "ss_gdn_bg".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_BG,
+                z17.clone(),
+                bg_ev0,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_BG,
+                z17.clone(),
+                rbg_ev0,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let _ = tc.push_term_eval(
+                &mats_all,
+                0,
+                M0_BETA_Q10,
+                concat_pts(&[&ch[..8], &ch[12..17]]),
+            );
+            let gm_ev = tc.push_term_eval(&mats_all, 0, M0_GAMMA, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_bg", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z17, &ch).mul(l_r).mul(gm_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 4. `ss_gdn_lwy` (`(I_gt * DKK) * BG = 512 * L_WY + REM_LWY - 256 * I_gt`):
+    // 4. `ss_gdn_lwy`:
     {
-        let z17 = tr.squeeze_ext4_vec(b"lwy_z", 17, true);
-        let _ = push_eval(
-            0,
-            M0_L_WY,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_LWY,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let dkk_gt: Vec<Ext4> = (0..(1 << 17))
+        let z17 = z_tr.squeeze_ext10_vec(b"lwy_z", 17, true);
+        let lwy_ev = eval_init(0, M0_L_WY, &z17, &mut init_evs);
+        let rlwy_ev = eval_init(0, M0_REM_LWY, &z17, &mut init_evs);
+        let dkk_gt: Vec<Ext10> = (0..(1 << 17))
             .map(|idx| {
                 let i = (idx >> 4) & 15;
                 let j = (idx >> 8) & 15;
                 if i > j {
-                    Ext4::from_bb(m0[M0_DKK][idx])
+                    Ext10::from_bb(m0[M0_DKK][idx])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let bg_ext: Vec<Ext4> = m0[M0_BG].par_iter().map(|&v| Ext4::from_bb(v)).collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &dkk_gt,
-            &bg_ext,
-            17,
-            0,
-            &z17,
-            &gmask,
-            "ss_gdn_lwy",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let eq_i = build_eq_table_lsb_ext4(&ch[4..8]);
-        let eq_j = build_eq_table_lsb_ext4(&ch[8..12]);
-        let mut dkk_terms = Vec::with_capacity(120);
-        for (j, &eq_j_val) in eq_j.iter().enumerate() {
-            for (i, &eq_i_val) in eq_i.iter().enumerate().skip(j + 1) {
-                dkk_terms.push(LinearTermExt4::PointEval {
-                    subtable: M0_DKK,
-                    point: concat_pts(&[
-                        &ch[..4],
-                        &bits_to_ext4(i, 4),
-                        &bits_to_ext4(j, 4),
-                        &ch[12..17],
-                    ]),
-                    weight: eq_i_val.mul(eq_j_val),
-                });
+        let bg_ext: Vec<Ext10> = m0[M0_BG].par_iter().map(|&v| Ext10::from_bb(v)).collect();
+        ein_inputs.push(EinSumProverInput {
+            left_tab: dkk_gt,
+            right_tab: bg_ext,
+            mu_s: 17,
+            kappa: 0,
+            z_s: z17.clone(),
+            spec_name: "ss_gdn_lwy".to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_L_WY,
+                z17.clone(),
+                lwy_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_LWY,
+                z17.clone(),
+                rlwy_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let eq_i = build_eq_table_lsb_ext10(&ch[4..8]);
+            let eq_j = build_eq_table_lsb_ext10(&ch[8..12]);
+            let mut dkk_terms = Vec::with_capacity(120);
+            for (j, &eq_j_val) in eq_j.iter().enumerate() {
+                for (i, &eq_i_val) in eq_i.iter().enumerate().skip(j + 1) {
+                    dkk_terms.push(LinearTermExt10::PointEval {
+                        subtable: M0_DKK,
+                        point: concat_pts(&[
+                            &ch[..4],
+                            &bits_to_ext10(i, 4),
+                            &bits_to_ext10(j, 4),
+                            &ch[12..17],
+                        ]),
+                        weight: eq_i_val.mul(eq_j_val),
+                    });
+                }
             }
-        }
-        online_claims[0].push(JointLinearClaimExt4 {
-            terms: dkk_terms,
-            rhs: l_r,
-        });
-        let bg_ev = push_eval(
-            0,
-            M0_BG,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_lwy", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(l_r).mul(bg_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
-        });
+            tc.online_claims[0].push(JointLinearClaimExt10 {
+                terms: dkk_terms,
+                rhs: l_r,
+            });
+            let bg_ev = tc.push_term_eval(&mats_all, 0, M0_BG, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_lwy", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z17, &ch).mul(l_r).mul(bg_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 5. `ss_gdn_dqk` (`q_n[i] @ k_n[j] = 724 * DQK + REM_DQK - 362 * act_gdn(g)`):
+    // 5. `ss_gdn_dqk`:
     {
-        let z_h = tr.squeeze_ext4_vec(b"dqk_zh", 4, true);
-        let z_i = tr.squeeze_ext4_vec(b"dqk_zi", 4, true);
-        let z_j = tr.squeeze_ext4_vec(b"dqk_zj", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"dqk_zg", 5, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"dqk_zh", 4, true);
+        let z_i = z_tr.squeeze_ext10_vec(b"dqk_zi", 4, true);
+        let z_j = z_tr.squeeze_ext10_vec(b"dqk_zj", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"dqk_zg", 5, true);
         let pt17 = concat_pts(&[&z_h, &z_i, &z_j, &z_g]);
-        let _ = push_eval(
-            0,
-            M0_DQK,
-            pt17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_DQK,
-            pt17,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let dqk_ev = eval_init(0, M0_DQK, &pt17, &mut init_evs);
+        let rdqk_ev = eval_init(0, M0_REM_DQK, &pt17, &mut init_evs);
 
-        let eq_i = build_eq_table_lsb_ext4(&z_i);
-        let eq_j = build_eq_table_lsb_ext4(&z_j);
-        let mut qn_i = vec![Ext4::ZERO; 512 * 128];
-        let mut kn_j = vec![Ext4::ZERO; 512 * 128];
+        let eq_i = build_eq_table_lsb_ext10(&z_i);
+        let eq_j = build_eq_table_lsb_ext10(&z_j);
+        let mut qn_i = vec![Ext10::ZERO; 512 * 128];
+        let mut kn_j = vec![Ext10::ZERO; 512 * 128];
         let b1 = RGRP_STRIDE;
         for g in 0..NUM_GDN_LAYERS {
             for h in 0..16 {
@@ -7350,266 +5942,252 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (prf, rho, ch, l_r, _r_r, term) =
-            prove_gmask_einsum_par_ext4(&qn_i, &kn_j, 9, 7, &z_hg, &gmask, "ss_gdn_dqk", &mut tr);
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let (r_h, r_g, r_d) = (&ch[..4], &ch[4..9], &ch[9..16]);
-        let eq_rg = build_eq_table_lsb_ext4(r_g);
-        let mut t_i = Vec::with_capacity(18);
-        let mut t_j = Vec::with_capacity(18);
-        let mut r_val = Ext4::ZERO;
-        for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
-            let pti = concat_pts(&[r_d, r_h, &z_i, &bits_to_ext4(3 * g, 6)]);
-            let ptj = concat_pts(&[r_d, r_h, &z_j, &bits_to_ext4(3 * g + 1, 6)]);
-            r_val = r_val.add(eq_rg_g.mul(mle_eval_bb_at_ext4(&m3[b1 + RGRP_YOUT], &ptj)));
-            t_i.push(LinearTermExt4::PointEval {
-                subtable: b1 + RGRP_YOUT,
-                point: pti,
-                weight: eq_rg_g,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: qn_i,
+            right_tab: kn_j,
+            mu_s: 9,
+            kappa: 7,
+            z_s: z_hg.clone(),
+            spec_name: "ss_gdn_dqk".to_string(),
+        });
+        let m3_ref = &m3;
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_DQK,
+                pt17.clone(),
+                dqk_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(M0_REM_DQK, pt17, rdqk_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let (r_h, r_g, r_d) = (&ch[..4], &ch[4..9], &ch[9..16]);
+            let eq_rg = build_eq_table_lsb_ext10(r_g);
+            let mut t_i = Vec::with_capacity(18);
+            let mut t_j = Vec::with_capacity(18);
+            let mut r_val = Ext10::ZERO;
+            for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
+                let pti = concat_pts(&[r_d, r_h, &z_i, &bits_to_ext10(3 * g, 6)]);
+                let ptj = concat_pts(&[r_d, r_h, &z_j, &bits_to_ext10(3 * g + 1, 6)]);
+                r_val = r_val.add(eq_rg_g.mul(mle_eval_bb_at_ext10(&m3_ref[b1 + RGRP_YOUT], &ptj)));
+                t_i.push(LinearTermExt10::PointEval {
+                    subtable: b1 + RGRP_YOUT,
+                    point: pti,
+                    weight: eq_rg_g,
+                });
+                t_j.push(LinearTermExt10::PointEval {
+                    subtable: b1 + RGRP_YOUT,
+                    point: ptj,
+                    weight: eq_rg_g,
+                });
+            }
+            tc.term_evs.push(r_val);
+            tc.online_claims[3].push(JointLinearClaimExt10 {
+                terms: t_i,
+                rhs: l_r,
             });
-            t_j.push(LinearTermExt4::PointEval {
-                subtable: b1 + RGRP_YOUT,
-                point: ptj,
-                weight: eq_rg_g,
+            tc.online_claims[3].push(JointLinearClaimExt10 {
+                terms: t_j,
+                rhs: r_val,
             });
-        }
-        tr.absorb_ext4(b"dqk_rr", r_val);
-        linear_point_evals.push(r_val);
-        online_claims[3].push(JointLinearClaimExt4 {
-            terms: t_i,
-            rhs: l_r,
-        });
-        online_claims[3].push(JointLinearClaimExt4 {
-            terms: t_j,
-            rhs: r_val,
-        });
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_dqk", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch[..9]).mul(l_r).mul(r_val)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
-        });
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_dqk", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_hg, &ch[..9]).mul(l_r).mul(r_val)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 6. `ss_gdn_awy` (`DQK * GAMMA = 512 * A_WY + REM_AWY - 256 * I_ge`; `GAMMA == 0` outside `I_ge` via `pi_gdn_gamma_zc`!):
+    // 6. `ss_gdn_awy`:
     {
-        let z17 = tr.squeeze_ext4_vec(b"awy_z", 17, true);
-        let _ = push_eval(
-            0,
-            M0_A_WY,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_AWY,
-            z17.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let dqk_ext: Vec<Ext4> = m0[M0_DQK].par_iter().map(|&v| Ext4::from_bb(v)).collect();
-        let gm_ext: Vec<Ext4> = m0[M0_GAMMA].par_iter().map(|&v| Ext4::from_bb(v)).collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &dqk_ext,
-            &gm_ext,
-            17,
-            0,
-            &z17,
-            &gmask,
-            "ss_gdn_awy",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let _ = push_eval(
-            0,
-            M0_DQK,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let gm_ev = push_eval(
-            0,
-            M0_GAMMA,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_awy", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(l_r).mul(gm_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        let z17 = z_tr.squeeze_ext10_vec(b"awy_z", 17, true);
+        let awy_ev = eval_init(0, M0_A_WY, &z17, &mut init_evs);
+        let rawy_ev = eval_init(0, M0_REM_AWY, &z17, &mut init_evs);
+        let dqk_ext: Vec<Ext10> = m0[M0_DQK].par_iter().map(|&v| Ext10::from_bb(v)).collect();
+        let gm_ext: Vec<Ext10> = m0[M0_GAMMA]
+            .par_iter()
+            .map(|&v| Ext10::from_bb(v))
+            .collect();
+        ein_inputs.push(EinSumProverInput {
+            left_tab: dqk_ext,
+            right_tab: gm_ext,
+            mu_s: 17,
+            kappa: 0,
+            z_s: z17.clone(),
+            spec_name: "ss_gdn_awy".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_A_WY,
+                z17.clone(),
+                awy_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_AWY,
+                z17.clone(),
+                rawy_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let _ = tc.push_term_eval(&mats_all, 0, M0_DQK, ch.clone());
+            let gm_ev = tc.push_term_eval(&mats_all, 0, M0_GAMMA, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_awy", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z17, &ch).mul(l_r).mul(gm_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 7. `ss_gdn_vbeta` (`BETA_Q10[h, t, g] * V_R[d, h, t, g] = 512 * V_BETA + REM_VBETA - 256 * act_gdn(g)`):
+    // 7. `ss_gdn_vbeta`:
     {
-        let z20 = tr.squeeze_ext4_vec(b"vb_z", 20, true);
-        let _ = push_eval(
-            0,
-            M0_V_BETA,
-            z20.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_VBETA,
-            z20.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let b_lift: Vec<Ext4> = (0..(1 << 20))
+        let z20 = z_tr.squeeze_ext10_vec(b"vb_z", 20, true);
+        let vb_ev = eval_init(0, M0_V_BETA, &z20, &mut init_evs);
+        let rvb_ev = eval_init(0, M0_REM_VBETA, &z20, &mut init_evs);
+        let b_lift: Vec<Ext10> = (0..(1 << 20))
             .map(|idx| {
                 let h = (idx >> 7) & 15;
                 let t = (idx >> 11) & 15;
                 let g = idx >> 15;
                 if g < 18 {
-                    Ext4::from_bb(m0[M0_BETA_Q10][h + (t << 4) + (g << 8)])
+                    Ext10::from_bb(m0[M0_BETA_Q10][h + (t << 4) + (g << 8)])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let vr_ext: Vec<Ext4> = (0..(1 << 20))
-            .map(|idx| {
-                let dh = idx & 2047;
-                let tg = idx >> 11;
-                Ext4::from_bb(m0[M0_CONV_SILU][dh + 4096 + (tg << 13)])
-            })
+        let vr_ext: Vec<Ext10> = (0..(1 << 20))
+            .map(|idx| Ext10::from_bb(m0[M0_CONV_SILU][(idx & 2047) + 4096 + ((idx >> 11) << 13)]))
             .collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &b_lift,
-            &vr_ext,
-            20,
-            0,
-            &z20,
-            &gmask,
-            "ss_gdn_vbeta",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let eq_rg = build_eq_table_lsb_ext4(&ch[15..20]);
-        let b_terms: Vec<LinearTermExt4> = (0..NUM_GDN_LAYERS)
-            .map(|g| LinearTermExt4::PointEval {
-                subtable: M0_BETA_Q10,
-                point: concat_pts(&[&ch[7..15], &bits_to_ext4(g, 5)]),
-                weight: eq_rg[g],
-            })
-            .collect();
-        online_claims[0].push(JointLinearClaimExt4 {
-            terms: b_terms,
-            rhs: l_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: b_lift,
+            right_tab: vr_ext,
+            mu_s: 20,
+            kappa: 0,
+            z_s: z20.clone(),
+            spec_name: "ss_gdn_vbeta".to_string(),
         });
-        let vr_pt = concat_pts(&[&ch[..11], &[Ext4::ZERO, Ext4::ONE], &ch[11..20]]);
-        let vr_ev = push_eval(
-            0,
-            M0_CONV_SILU,
-            vr_pt,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_vbeta", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z20, &ch).mul(l_r).mul(vr_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
-        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_V_BETA,
+                z20.clone(),
+                vb_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_VBETA,
+                z20.clone(),
+                rvb_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let eq_rg = build_eq_table_lsb_ext10(&ch[15..20]);
+            let b_terms: Vec<LinearTermExt10> = (0..NUM_GDN_LAYERS)
+                .map(|g| LinearTermExt10::PointEval {
+                    subtable: M0_BETA_Q10,
+                    point: concat_pts(&[&ch[7..15], &bits_to_ext10(g, 5)]),
+                    weight: eq_rg[g],
+                })
+                .collect();
+            tc.online_claims[0].push(JointLinearClaimExt10 {
+                terms: b_terms,
+                rhs: l_r,
+            });
+            let vr_pt = concat_pts(&[&ch[..11], &[Ext10::ZERO, Ext10::ONE], &ch[11..20]]);
+            let vr_ev = tc.push_term_eval(&mats_all, 0, M0_CONV_SILU, vr_pt);
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_vbeta", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z20, &ch).mul(l_r).mul(vr_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 8 & 9: `ss_gdn_uwy_solve` (`L_WY @ U_WY = 512*(V_BETA - U_WY) + 256*act_gdn - REM_UWY`) & `ss_gdn_ywy_read` (`A_WY @ U_WY = 512*Y_WY + REM_YWY - 256*act_gdn`):
+    // 8 & 9: `ss_gdn_uwy_solve` & `ss_gdn_ywy_read`:
     for (spec, mat_st, out_st, rem_st, is_solve) in [
         ("ss_gdn_uwy_solve", M0_L_WY, M0_U_WY, M0_REM_UWY, true),
         ("ss_gdn_ywy_read", M0_A_WY, M0_Y_WY, M0_REM_YWY, false),
     ] {
-        let z_d = tr.squeeze_ext4_vec(b"wy_zd", 7, true);
-        let z_h = tr.squeeze_ext4_vec(b"wy_zh", 4, true);
-        let z_i = tr.squeeze_ext4_vec(b"wy_zi", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"wy_zg", 5, true);
+        let z_d = z_tr.squeeze_ext10_vec(b"wy_zd", 7, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"wy_zh", 4, true);
+        let z_i = z_tr.squeeze_ext10_vec(b"wy_zi", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"wy_zg", 5, true);
         let pt20 = concat_pts(&[&z_d, &z_h, &z_i, &z_g]);
-        if is_solve {
-            let _ = push_eval(
-                0,
-                M0_V_BETA,
-                pt20.clone(),
-                &mut tr,
-                &mut linear_point_evals,
-                &mut online_claims,
-            );
-        }
-        let _ = push_eval(
-            0,
-            out_st,
-            pt20.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            rem_st,
-            pt20,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let opt_vb = if is_solve {
+            Some(eval_init(0, M0_V_BETA, &pt20, &mut init_evs))
+        } else {
+            None
+        };
+        let o_ev = eval_init(0, out_st, &pt20, &mut init_evs);
+        let r_ev = eval_init(0, rem_st, &pt20, &mut init_evs);
 
-        let eq_i = build_eq_table_lsb_ext4(&z_i);
-        let eq_d = build_eq_table_lsb_ext4(&z_d);
-        let mut left_hgj = vec![Ext4::ZERO; 512 * 16];
-        let mut right_hgj = vec![Ext4::ZERO; 512 * 16];
+        let eq_i = build_eq_table_lsb_ext10(&z_i);
+        let eq_d = build_eq_table_lsb_ext10(&z_d);
+        let mut left_hgj = vec![Ext10::ZERO; 512 * 16];
+        let mut right_hgj = vec![Ext10::ZERO; 512 * 16];
         for g in 0..32 {
             for h in 0..16 {
                 let hg = h + (g << 4);
                 for j in 0..16 {
-                    let mut sl = Ext4::ZERO;
+                    let mut sl = Ext10::ZERO;
                     for i in 0..16 {
                         sl = sl
                             .add(eq_i[i].scale_bb(m0[mat_st][h + (i << 4) + (j << 8) + (g << 12)]));
                     }
                     left_hgj[hg + (j << 9)] = sl;
-                    let mut sr = Ext4::ZERO;
+                    let mut sr = Ext10::ZERO;
                     let u_base = (h << 7) + (j << 11) + (g << 15);
                     for d in 0..128 {
                         sr = sr.add(eq_d[d].scale_bb(m0[M0_U_WY][u_base + d]));
@@ -7619,155 +6197,157 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (prf, rho, ch, l_r, _r_r, term) =
-            prove_gmask_einsum_par_ext4(&left_hgj, &right_hgj, 9, 4, &z_hg, &gmask, spec, &mut tr);
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let (r_h, r_g, r_j) = (&ch[..4], &ch[4..9], &ch[9..13]);
-        online_claims[0].push(JointLinearClaimExt4::point_eval(
-            mat_st,
-            concat_pts(&[r_h, &z_i, r_j, r_g]),
-            l_r,
-        ));
-        let u_ev = push_eval(
-            0,
-            M0_U_WY,
-            concat_pts(&[&z_d, r_h, r_j, r_g]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch[..9]).mul(l_r).mul(u_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: left_hgj,
+            right_tab: right_hgj,
+            mu_s: 9,
+            kappa: 4,
+            z_s: z_hg.clone(),
+            spec_name: spec.to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            if let Some(vbe) = opt_vb {
+                tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                    M0_V_BETA,
+                    pt20.clone(),
+                    vbe,
+                ));
+            }
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                out_st,
+                pt20.clone(),
+                o_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(rem_st, pt20, r_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let (r_h, r_g, r_j) = (&ch[..4], &ch[4..9], &ch[9..13]);
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                mat_st,
+                concat_pts(&[r_h, &z_i, r_j, r_g]),
+                l_r,
+            ));
+            let u_ev = tc.push_term_eval(&mats_all, 0, M0_U_WY, concat_pts(&[&z_d, r_h, r_j, r_g]));
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, spec, &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z_hg, &ch[..9]).mul(l_r).mul(u_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 10. `ss_gdn_gated` (`Y_NORM * Z_SILU = 256 * GATED + REM_GATED - 128 * act_gdn(g)`):
+    // 10. `ss_gdn_gated`:
     {
-        let z20 = tr.squeeze_ext4_vec(b"gg_z", 20, true);
-        let _ = push_eval(
-            0,
-            M0_GATED,
-            z20.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_REM_GATED,
-            z20.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let z20 = z_tr.squeeze_ext10_vec(b"gg_z", 20, true);
+        let gt_ev = eval_init(0, M0_GATED, &z20, &mut init_evs);
+        let rgt_ev = eval_init(0, M0_REM_GATED, &z20, &mut init_evs);
         let b1 = RGRP_STRIDE;
-        let yn_20: Vec<Ext4> = (0..(1 << 20))
+        let yn_20: Vec<Ext10> = (0..(1 << 20))
             .map(|idx| {
                 let g = idx >> 15;
                 if g < 18 {
-                    let dht = idx & 0x7FFF;
-                    Ext4::from_bb(m3[b1 + RGRP_YOUT][dht + ((3 * g + 2) << 15)])
+                    Ext10::from_bb(m3[b1 + RGRP_YOUT][(idx & 0x7FFF) + ((3 * g + 2) << 15)])
                 } else {
-                    Ext4::ZERO
+                    Ext10::ZERO
                 }
             })
             .collect();
-        let zs_20: Vec<Ext4> = m0[M0_Z_SILU]
+        let zs_20: Vec<Ext10> = m0[M0_Z_SILU]
             .par_iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &yn_20,
-            &zs_20,
-            20,
-            0,
-            &z20,
-            &gmask,
-            "ss_gdn_gated",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let eq_rg = build_eq_table_lsb_ext4(&ch[15..20]);
-        let mut yn_terms = Vec::with_capacity(18);
-        for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
-            yn_terms.push(LinearTermExt4::PointEval {
-                subtable: b1 + RGRP_YOUT,
-                point: concat_pts(&[&ch[..15], &bits_to_ext4(3 * g + 2, 6)]),
-                weight: eq_rg_g,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: yn_20,
+            right_tab: zs_20,
+            mu_s: 20,
+            kappa: 0,
+            z_s: z20.clone(),
+            spec_name: "ss_gdn_gated".to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_GATED,
+                z20.clone(),
+                gt_ev,
+            ));
+            tc.online_claims[0].push(JointLinearClaimExt10::point_eval(
+                M0_REM_GATED,
+                z20.clone(),
+                rgt_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let eq_rg = build_eq_table_lsb_ext10(&ch[15..20]);
+            let mut yn_terms = Vec::with_capacity(18);
+            for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
+                yn_terms.push(LinearTermExt10::PointEval {
+                    subtable: b1 + RGRP_YOUT,
+                    point: concat_pts(&[&ch[..15], &bits_to_ext10(3 * g + 2, 6)]),
+                    weight: eq_rg_g,
+                });
+            }
+            tc.online_claims[3].push(JointLinearClaimExt10 {
+                terms: yn_terms,
+                rhs: l_r,
             });
-        }
-        online_claims[3].push(JointLinearClaimExt4 {
-            terms: yn_terms,
-            rhs: l_r,
-        });
-        let zs_ev = push_eval(
-            0,
-            M0_Z_SILU,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_gated", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z20, &ch).mul(l_r).mul(zs_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
-        });
+            let zs_ev = tc.push_term_eval(&mats_all, 0, M0_Z_SILU, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gdn_gated", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z20, &ch).mul(l_r).mul(zs_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 11. `ss_gqa_qk`: `(I_caus(tj, ti, q) * KH_R[dh, hq>>2, tj, q]) @ QH_R[dh, hq, ti, q] = 256 * SC_Q8 + REM_SC - 128 * I_caus`
+    // 11. `ss_gqa_qk`:
     {
-        let z_tj = tr.squeeze_ext4_vec(b"qk_ztj", 4, true);
-        let z_ti = tr.squeeze_ext4_vec(b"qk_zti", 4, true);
-        let z_hq = tr.squeeze_ext4_vec(b"qk_zhq", 3, true);
-        let z_q = tr.squeeze_ext4_vec(b"qk_zq", 3, true);
+        let z_tj = z_tr.squeeze_ext10_vec(b"qk_ztj", 4, true);
+        let z_ti = z_tr.squeeze_ext10_vec(b"qk_zti", 4, true);
+        let z_hq = z_tr.squeeze_ext10_vec(b"qk_zhq", 3, true);
+        let z_q = z_tr.squeeze_ext10_vec(b"qk_zq", 3, true);
         let pt14 = concat_pts(&[&z_tj, &z_ti, &z_hq, &z_q]);
-        let _ = push_eval(
-            1,
-            M1_SC_Q8,
-            pt14.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_REM_SC,
-            pt14,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let sc_ev = eval_init(1, M1_SC_Q8, &pt14, &mut init_evs);
+        let rsc_ev = eval_init(1, M1_REM_SC, &pt14, &mut init_evs);
 
-        let eq_tj = build_eq_table_lsb_ext4(&z_tj);
-        let mut k_caus = vec![Ext4::ZERO; 1024 * 256];
-        let mut q_unf = vec![Ext4::ZERO; 1024 * 256];
+        let eq_tj = build_eq_table_lsb_ext10(&z_tj);
+        let mut k_caus = vec![Ext10::ZERO; 1024 * 256];
+        let mut q_unf = vec![Ext10::ZERO; 1024 * 256];
         for q in 0..GQA_PAD {
             for hq in 0..GQA_HQ {
                 let hk = hq >> 2;
@@ -7775,7 +6355,7 @@ fn prove_full_24l_qwen35_turn_inner(
                     let row10 = ti + (hq << 4) + (q << 7);
                     let q_base = (hq << 8) + (ti << 11) + (q << 15);
                     for dh in 0..256 {
-                        q_unf[row10 + (dh << 10)] = Ext4::from_bb(m1[M1_QH_R][q_base + dh]);
+                        q_unf[row10 + (dh << 10)] = Ext10::from_bb(m1[M1_QH_R][q_base + dh]);
                     }
                     if q < NUM_GQA_LAYERS {
                         for (tj, &ew) in eq_tj[..=ti].iter().enumerate() {
@@ -7790,264 +6370,261 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z10 = concat_pts(&[&z_ti, &z_hq, &z_q]);
-        let (prf, rho, ch, l_r, _r_r, term) =
-            prove_gmask_einsum_par_ext4(&k_caus, &q_unf, 10, 8, &z10, &gmask, "ss_gqa_qk", &mut tr);
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let (r_ti, r_hq, r_q, r_dh) = (&ch[..4], &ch[4..7], &ch[7..10], &ch[10..18]);
-        let eq_rti = build_eq_table_lsb_ext4(r_ti);
-        let eq_rq = build_eq_table_lsb_ext4(r_q);
-        let mut k_terms = Vec::with_capacity(96);
-        for (q, &eq_rq_q) in eq_rq[..NUM_GQA_LAYERS].iter().enumerate() {
-            let q_bits = bits_to_ext4(q, 3);
-            for tj in 0..16 {
-                let mut sum_ti = Ext4::ZERO;
-                for &eti in &eq_rti[tj..16] {
-                    sum_ti = sum_ti.add(eti);
+        ein_inputs.push(EinSumProverInput {
+            left_tab: k_caus,
+            right_tab: q_unf,
+            mu_s: 10,
+            kappa: 8,
+            z_s: z10.clone(),
+            spec_name: "ss_gqa_qk".to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_SC_Q8,
+                pt14.clone(),
+                sc_ev,
+            ));
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(M1_REM_SC, pt14, rsc_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let (r_ti, r_hq, r_q, r_dh) = (&ch[..4], &ch[4..7], &ch[7..10], &ch[10..18]);
+            let eq_rti = build_eq_table_lsb_ext10(r_ti);
+            let eq_rq = build_eq_table_lsb_ext10(r_q);
+            let mut k_terms = Vec::with_capacity(96);
+            for (q, &eq_rq_q) in eq_rq[..NUM_GQA_LAYERS].iter().enumerate() {
+                let q_bits = bits_to_ext10(q, 3);
+                for tj in 0..16 {
+                    let mut sum_ti = Ext10::ZERO;
+                    for &eti in &eq_rti[tj..16] {
+                        sum_ti = sum_ti.add(eti);
+                    }
+                    k_terms.push(LinearTermExt10::PointEval {
+                        subtable: M1_KH_R,
+                        point: concat_pts(&[r_dh, &[r_hq[2]], &bits_to_ext10(tj, 4), &q_bits]),
+                        weight: eq_rq_q.mul(eq_tj[tj]).mul(sum_ti),
+                    });
                 }
-                let wt = eq_rq_q.mul(eq_tj[tj]).mul(sum_ti);
-                k_terms.push(LinearTermExt4::PointEval {
-                    subtable: M1_KH_R,
-                    point: concat_pts(&[r_dh, &[r_hq[2]], &bits_to_ext4(tj, 4), &q_bits]),
-                    weight: wt,
-                });
             }
-        }
-        online_claims[1].push(JointLinearClaimExt4 {
-            terms: k_terms,
-            rhs: l_r,
-        });
-        let q_ev = push_eval(
-            1,
-            M1_QH_R,
-            concat_pts(&[r_dh, r_hq, r_ti, r_q]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_qk", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z10, &ch[..10]).mul(l_r).mul(q_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
-        });
+            tc.online_claims[1].push(JointLinearClaimExt10 {
+                terms: k_terms,
+                rhs: l_r,
+            });
+            let q_ev =
+                tc.push_term_eval(&mats_all, 1, M1_QH_R, concat_pts(&[r_dh, r_hq, r_ti, r_q]));
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gqa_qk", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z10, &ch[..10]).mul(l_r).mul(q_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 12. `ss_gqa_sel_bool`: `SEL_MAX * (1 - SEL_MAX) == 0`
+    // 12. `ss_gqa_sel_bool`:
     {
-        let z14 = tr.squeeze_ext4_vec(b"selb_z", 14, true);
-        let sel_ext: Vec<Ext4> = m1[M1_SEL_MAX].iter().map(|&v| Ext4::from_bb(v)).collect();
-        let comp_ext: Vec<Ext4> = sel_ext.iter().map(|&v| Ext4::ONE.sub(v)).collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &sel_ext,
-            &comp_ext,
-            14,
-            0,
-            &z14,
-            &gmask,
-            "ss_gqa_sel_bool",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
-            M1_SEL_MAX,
-            ch.clone(),
-            l_r,
-        ));
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_sel_bool", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z14, &ch).mul(l_r).mul(Ext4::ONE.sub(l_r))),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        let z14 = z_tr.squeeze_ext10_vec(b"selb_z", 14, true);
+        let sel_ext: Vec<Ext10> = m1[M1_SEL_MAX].iter().map(|&v| Ext10::from_bb(v)).collect();
+        let comp_ext: Vec<Ext10> = sel_ext.iter().map(|&v| Ext10::ONE.sub(v)).collect();
+        ein_inputs.push(EinSumProverInput {
+            left_tab: sel_ext,
+            right_tab: comp_ext,
+            mu_s: 14,
+            kappa: 0,
+            z_s: z14.clone(),
+            spec_name: "ss_gqa_sel_bool".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_SEL_MAX,
+                ch.clone(),
+                l_r,
+            ));
+            let (w_sum, w_at) =
+                GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gqa_sel_bool", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z14, &ch).mul(l_r).mul(Ext10::ONE.sub(l_r))),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 13. `ss_gqa_sel_max`: `SEL_MAX * (M_MAX[ti, hq, q] - SC_Q8[tj, ti, hq, q]) == 0`
+    // 13. `ss_gqa_sel_max`:
     {
-        let z14 = tr.squeeze_ext4_vec(b"selm_z", 14, true);
-        let sel_ext: Vec<Ext4> = m1[M1_SEL_MAX].iter().map(|&v| Ext4::from_bb(v)).collect();
-        let diff_ext: Vec<Ext4> = (0..(1 << 14))
-            .map(|idx| Ext4::from_bb(bsub(m1[M1_M_MAX][idx >> 4], m1[M1_SC_Q8][idx])))
+        let z14 = z_tr.squeeze_ext10_vec(b"selm_z", 14, true);
+        let sel_ext: Vec<Ext10> = m1[M1_SEL_MAX].iter().map(|&v| Ext10::from_bb(v)).collect();
+        let diff_ext: Vec<Ext10> = (0..(1 << 14))
+            .map(|idx| Ext10::from_bb(bsub(m1[M1_M_MAX][idx >> 4], m1[M1_SC_Q8][idx])))
             .collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &sel_ext,
-            &diff_ext,
-            14,
-            0,
-            &z14,
-            &gmask,
-            "ss_gqa_sel_max",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
-            M1_SEL_MAX,
-            ch.clone(),
-            l_r,
-        ));
-        let m_ev = push_eval(
-            1,
-            M1_M_MAX,
-            ch[4..].to_vec(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let sc_ev = push_eval(
-            1,
-            M1_SC_Q8,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_sel_max", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z14, &ch).mul(l_r).mul(m_ev.sub(sc_ev))),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: sel_ext,
+            right_tab: diff_ext,
+            mu_s: 14,
+            kappa: 0,
+            z_s: z14.clone(),
+            spec_name: "ss_gqa_sel_max".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_SEL_MAX,
+                ch.clone(),
+                l_r,
+            ));
+            let m_ev = tc.push_term_eval(&mats_all, 1, M1_M_MAX, ch[4..].to_vec());
+            let sc_ev = tc.push_term_eval(&mats_all, 1, M1_SC_Q8, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gqa_sel_max", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z14, &ch).mul(l_r).mul(m_ev.sub(sc_ev))),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 14. `ss_gqa_psm_div`: `Z_SM[ti, hq, q] * P_SM[tj, ti, hq, q] == 4096 * E_SM - REM_PSM`
+    // 14. `ss_gqa_psm_div`:
     {
-        let z14 = tr.squeeze_ext4_vec(b"psmd_z", 14, true);
-        let _ = push_eval(
-            1,
-            M1_E_SM,
-            z14.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_REM_PSM,
-            z14.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let z_lift: Vec<Ext4> = (0..(1 << 14))
-            .map(|idx| Ext4::from_bb(m1[M1_Z_SM][idx >> 4]))
+        let z14 = z_tr.squeeze_ext10_vec(b"psmd_z", 14, true);
+        let esm_ev = eval_init(1, M1_E_SM, &z14, &mut init_evs);
+        let rpsm_ev = eval_init(1, M1_REM_PSM, &z14, &mut init_evs);
+        let z_lift: Vec<Ext10> = (0..(1 << 14))
+            .map(|idx| Ext10::from_bb(m1[M1_Z_SM][idx >> 4]))
             .collect();
-        let p_ext: Vec<Ext4> = m1[M1_P_SM].iter().map(|&v| Ext4::from_bb(v)).collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &z_lift,
-            &p_ext,
-            14,
-            0,
-            &z14,
-            &gmask,
-            "ss_gqa_psm_div",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
-            M1_Z_SM,
-            ch[4..].to_vec(),
-            l_r,
-        ));
-        let p_ev = push_eval(
-            1,
-            M1_P_SM,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_psm_div", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z14, &ch).mul(l_r).mul(p_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        let p_ext: Vec<Ext10> = m1[M1_P_SM].iter().map(|&v| Ext10::from_bb(v)).collect();
+        ein_inputs.push(EinSumProverInput {
+            left_tab: z_lift,
+            right_tab: p_ext,
+            mu_s: 14,
+            kappa: 0,
+            z_s: z14.clone(),
+            spec_name: "ss_gqa_psm_div".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_E_SM,
+                z14.clone(),
+                esm_ev,
+            ));
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_REM_PSM,
+                z14.clone(),
+                rpsm_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_Z_SM,
+                ch[4..].to_vec(),
+                l_r,
+            ));
+            let p_ev = tc.push_term_eval(&mats_all, 1, M1_P_SM, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gqa_psm_div", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z14, &ch).mul(l_r).mul(p_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 15. `ss_gqa_pv`: `P_SM[tj, ti, hq, q] @ V_PROJ[dh, hq>>2, tj, q] == 4096 * AO_H + REM_AOH - 2048 * act_gqa`
+    // 15. `ss_gqa_pv`:
     {
-        let z_dh = tr.squeeze_ext4_vec(b"pv_zdh", 8, true);
-        let z_hq = tr.squeeze_ext4_vec(b"pv_zhq", 3, true);
-        let z_ti = tr.squeeze_ext4_vec(b"pv_zti", 4, true);
-        let z_q = tr.squeeze_ext4_vec(b"pv_zq", 3, true);
+        let z_dh = z_tr.squeeze_ext10_vec(b"pv_zdh", 8, true);
+        let z_hq = z_tr.squeeze_ext10_vec(b"pv_zhq", 3, true);
+        let z_ti = z_tr.squeeze_ext10_vec(b"pv_zti", 4, true);
+        let z_q = z_tr.squeeze_ext10_vec(b"pv_zq", 3, true);
         let pt18 = concat_pts(&[&z_dh, &z_hq, &z_ti, &z_q]);
-        let _ = push_eval(
-            1,
-            M1_AO_H,
-            pt18.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_REM_AOH,
-            pt18,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
+        let aoh_ev = eval_init(1, M1_AO_H, &pt18, &mut init_evs);
+        let raoh_ev = eval_init(1, M1_REM_AOH, &pt18, &mut init_evs);
 
-        let eq_ti = build_eq_table_lsb_ext4(&z_ti);
-        let eq_dh = build_eq_table_lsb_ext4(&z_dh);
-        let mut p_fold = vec![Ext4::ZERO; 64 * 16];
-        let mut v_fold = vec![Ext4::ZERO; 64 * 16];
+        let eq_ti = build_eq_table_lsb_ext10(&z_ti);
+        let eq_dh = build_eq_table_lsb_ext10(&z_dh);
+        let mut p_fold = vec![Ext10::ZERO; 64 * 16];
+        let mut v_fold = vec![Ext10::ZERO; 64 * 16];
         for q in 0..8 {
             for hq in 0..8 {
                 let hk = hq >> 2;
                 let hqq = hq + (q << 3);
                 for tj in 0..16 {
-                    let mut sp = Ext4::ZERO;
+                    let mut sp = Ext10::ZERO;
                     for ti in 0..16 {
                         sp = sp.add(
                             eq_ti[ti].scale_bb(m1[M1_P_SM][tj + (ti << 4) + (hq << 8) + (q << 11)]),
                         );
                     }
                     p_fold[hqq + (tj << 6)] = sp;
-                    let mut sv = Ext4::ZERO;
+                    let mut sv = Ext10::ZERO;
                     let v_base = (hk << 8) + (tj << 9) + (q << 13);
                     for dh in 0..256 {
                         sv = sv.add(eq_dh[dh].scale_bb(m1[M1_V_PROJ][v_base + dh]));
@@ -8057,220 +6634,238 @@ fn prove_full_24l_qwen35_turn_inner(
             }
         }
         let z6 = concat_pts(&[&z_hq, &z_q]);
-        let (prf, rho, ch, l_r, _r_r, term) =
-            prove_gmask_einsum_par_ext4(&p_fold, &v_fold, 6, 4, &z6, &gmask, "ss_gqa_pv", &mut tr);
-        tr.absorb_ext4(b"ss_lr", l_r);
-        let (r_hq, r_q, r_tj) = (&ch[..3], &ch[3..6], &ch[6..10]);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
-            M1_P_SM,
-            concat_pts(&[r_tj, &z_ti, r_hq, r_q]),
-            l_r,
-        ));
-        let v_ev = push_eval(
-            1,
-            M1_V_PROJ,
-            concat_pts(&[&z_dh, &[r_hq[2]], r_tj, r_q]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_pv", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z6, &ch[..6]).mul(l_r).mul(v_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: p_fold,
+            right_tab: v_fold,
+            mu_s: 6,
+            kappa: 4,
+            z_s: z6.clone(),
+            spec_name: "ss_gqa_pv".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_AO_H,
+                pt18.clone(),
+                aoh_ev,
+            ));
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(M1_REM_AOH, pt18, raoh_ev));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            let (r_hq, r_q, r_tj) = (&ch[..3], &ch[3..6], &ch[6..10]);
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_P_SM,
+                concat_pts(&[r_tj, &z_ti, r_hq, r_q]),
+                l_r,
+            ));
+            let v_ev = tc.push_term_eval(
+                &mats_all,
+                1,
+                M1_V_PROJ,
+                concat_pts(&[&z_dh, &[r_hq[2]], r_tj, r_q]),
+            );
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gqa_pv", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z6, &ch[..6]).mul(l_r).mul(v_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 16. `ss_gqa_aog`: `AO_H * SIG_GATE == 1024 * AO_G + REM_AOG - 512 * act_gqa`
+    // 16. `ss_gqa_aog`:
     {
-        let z18 = tr.squeeze_ext4_vec(b"aog_z", 18, true);
-        let _ = push_eval(
-            1,
-            M1_AO_G,
-            z18.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            1,
-            M1_REM_AOG,
-            z18.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let aoh_ext: Vec<Ext4> = m1[M1_AO_H].par_iter().map(|&v| Ext4::from_bb(v)).collect();
-        let sg_ext: Vec<Ext4> = m1[M1_SIG_GATE]
+        let z18 = z_tr.squeeze_ext10_vec(b"aog_z", 18, true);
+        let aog_ev = eval_init(1, M1_AO_G, &z18, &mut init_evs);
+        let raog_ev = eval_init(1, M1_REM_AOG, &z18, &mut init_evs);
+        let aoh_ext: Vec<Ext10> = m1[M1_AO_H].par_iter().map(|&v| Ext10::from_bb(v)).collect();
+        let sg_ext: Vec<Ext10> = m1[M1_SIG_GATE]
             .par_iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &aoh_ext,
-            &sg_ext,
-            18,
-            0,
-            &z18,
-            &gmask,
-            "ss_gqa_aog",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(M1_AO_H, ch.clone(), l_r));
-        let sg_ev = push_eval(
-            1,
-            M1_SIG_GATE,
-            ch.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_aog", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term.sub(eq_mle_ext4(&z18, &ch).mul(l_r).mul(sg_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: aoh_ext,
+            right_tab: sg_ext,
+            mu_s: 18,
+            kappa: 0,
+            z_s: z18.clone(),
+            spec_name: "ss_gqa_aog".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_AO_G,
+                z18.clone(),
+                aog_ev,
+            ));
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(
+                M1_REM_AOG,
+                z18.clone(),
+                raog_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[1].push(JointLinearClaimExt10::point_eval(M1_AO_H, ch.clone(), l_r));
+            let sg_ev = tc.push_term_eval(&mats_all, 1, M1_SIG_GATE, ch.clone());
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_gqa_aog", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term.sub(eq_mle_ext10(&z18, &ch).mul(l_r).mul(sg_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 17. `ss_mlp_swiglu`: `GATE_SILU * MLP_UP == 512 * SWIGLU + REM_SWIGLU - 256 * act_mlp`
+    // 17. `ss_mlp_swiglu`:
     {
-        let z21 = tr.squeeze_ext4_vec(b"swg_z", 21, true);
-        let _ = push_eval(
-            2,
-            M2_SWIGLU,
-            z21.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            2,
-            M2_REM_SWIGLU,
-            z21.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let gs_ext: Vec<Ext4> = m2[M2_GATE_SILU]
+        let z21 = z_tr.squeeze_ext10_vec(b"swg_z", 21, true);
+        let sw_ev = eval_init(2, M2_SWIGLU, &z21, &mut init_evs);
+        let rsw_ev = eval_init(2, M2_REM_SWIGLU, &z21, &mut init_evs);
+        let gs_ext: Vec<Ext10> = m2[M2_GATE_SILU]
             .par_iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let up_ext: Vec<Ext4> = m2[M2_MLP_UP]
+        let up_ext: Vec<Ext10> = m2[M2_MLP_UP]
             .par_iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let (prf, rho, ch, l_r, _r_r, term) = prove_gmask_einsum_par_ext4(
-            &gs_ext,
-            &up_ext,
-            21,
-            0,
-            &z21,
-            &gmask,
-            "ss_mlp_swiglu",
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_r);
-        online_claims[2].push(JointLinearClaimExt4::point_eval(
-            M2_GATE_SILU,
-            ch.clone(),
-            l_r,
-        ));
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_mlp_swiglu", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &w_sum,
-            prf.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            vec![LinearTermExt4::PointEval {
-                subtable: M2_MLP_UP,
-                point: ch.clone(),
-                weight: eq_mle_ext4(&z21, &ch).mul(l_r),
-            }],
-            gm_limb_ids,
-            &w_at,
-            rho,
-            term,
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf,
-            left_at_r: l_r,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: gs_ext,
+            right_tab: up_ext,
+            mu_s: 21,
+            kappa: 0,
+            z_s: z21.clone(),
+            spec_name: "ss_mlp_swiglu".to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_SWIGLU,
+                z21.clone(),
+                sw_ev,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_REM_SWIGLU,
+                z21.clone(),
+                rsw_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_r,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[2].push(JointLinearClaimExt10::point_eval(
+                M2_GATE_SILU,
+                ch.clone(),
+                l_r,
+            ));
+            let (w_sum, w_at) = GMaskExt10::build_spec_weights(gm_specs_ref, "ss_mlp_swiglu", &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &w_sum,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                vec![LinearTermExt10::PointEval {
+                    subtable: M2_MLP_UP,
+                    point: ch.clone(),
+                    weight: eq_mle_ext10(&z21, &ch).mul(l_r),
+                }],
+                gm_limb_ids,
+                &w_at,
+                rho,
+                term,
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_r,
+            });
+        }));
     }
 
-    // 18..29: `RMSNorm` `4` bilinear checks × `3` groups (`sq`, `p4u`, `p2r`, `xrho`):
-    let build_rms_xin_vec = |g_idx: usize| -> Vec<Ext4> {
+    // 18..29: `RMSNorm` `4 × 3` bilinear checks:
+    let build_rms_xin_vec = |g_idx: usize| -> Vec<Ext10> {
         match g_idx {
             0 => {
-                let mut v = vec![Ext4::ZERO; 1 << 20];
+                let mut v = vec![Ext10::ZERO; 1 << 20];
                 for slot in 0..32 {
                     for td in 0..(1 << 14) {
-                        v[td + (slot << 14)] = Ext4::from_bb(m2[M2_H_IN][td + (slot << 14)]);
+                        v[td + (slot << 14)] = Ext10::from_bb(m2[M2_H_IN][td + (slot << 14)]);
                     }
                 }
                 for l in 0..32 {
                     for td in 0..(1 << 14) {
-                        v[td + ((32 + l) << 14)] = Ext4::from_bb(m2[M2_H_MID][td + (l << 14)]);
+                        v[td + ((32 + l) << 14)] = Ext10::from_bb(m2[M2_H_MID][td + (l << 14)]);
                     }
                 }
                 v
             }
             1 => {
-                let mut v = vec![Ext4::ZERO; 1 << 21];
+                let mut v = vec![Ext10::ZERO; 1 << 21];
                 for g in 0..18 {
                     for t in 0..16 {
                         for dh in 0..2048 {
                             let c0 = m0[M0_CONV_SILU][dh + (t << 13) + (g << 17)];
                             let c1 = m0[M0_CONV_SILU][dh + 2048 + (t << 13) + (g << 17)];
                             let yw = m0[M0_Y_WY][dh + (t << 11) + (g << 15)];
-                            v[dh + (t << 11) + ((3 * g) << 15)] = Ext4::from_bb(bmul(2, c0));
-                            v[dh + (t << 11) + ((3 * g + 1) << 15)] = Ext4::from_bb(bmul(2, c1));
-                            v[dh + (t << 11) + ((3 * g + 2) << 15)] = Ext4::from_bb(yw);
+                            v[dh + (t << 11) + ((3 * g) << 15)] = Ext10::from_bb(bmul(2, c0));
+                            v[dh + (t << 11) + ((3 * g + 1) << 15)] = Ext10::from_bb(bmul(2, c1));
+                            v[dh + (t << 11) + ((3 * g + 2) << 15)] = Ext10::from_bb(yw);
                         }
                     }
                 }
                 v
             }
             _ => {
-                let mut v = vec![Ext4::ZERO; 1 << 19];
+                let mut v = vec![Ext10::ZERO; 1 << 19];
                 for q in 0..8 {
                     for t in 0..16 {
                         for hq in 0..8 {
                             for d in 0..256 {
                                 let qr = m1[M1_Q_RAW][d + (hq << 8) + (t << 11) + (q << 15)];
                                 v[d + (hq << 8) + (t << 12) + (q << 16)] =
-                                    Ext4::from_bb(bmul(2, qr));
+                                    Ext10::from_bb(bmul(2, qr));
                             }
                         }
                         for hk in 0..2 {
                             for d in 0..256 {
                                 let kr = m1[M1_K_RAW][d + (hk << 8) + (t << 9) + (q << 13)];
                                 v[d + ((8 + hk) << 8) + (t << 12) + (q << 16)] =
-                                    Ext4::from_bb(bmul(2, kr));
+                                    Ext10::from_bb(bmul(2, kr));
                             }
                         }
                     }
@@ -8280,96 +6875,98 @@ fn prove_full_24l_qwen35_turn_inner(
         }
     };
 
-    let discharge_rms_xin =
-        |g_idx: usize,
-         pt: &[Ext4],
-         expected_val: Ext4,
-         onl_cl: &mut [Vec<JointLinearClaimExt4>; 4]| {
-            match g_idx {
-                0 => {
-                    let s5 = pt[19];
-                    let pt19 = pt[..19].to_vec();
-                    onl_cl[2].push(JointLinearClaimExt4 {
-                        terms: vec![
-                            LinearTermExt4::PointEval {
-                                subtable: M2_H_IN,
-                                point: pt19.clone(),
-                                weight: Ext4::ONE.sub(s5),
-                            },
-                            LinearTermExt4::PointEval {
-                                subtable: M2_H_MID,
-                                point: pt19,
-                                weight: s5,
-                            },
-                        ],
-                        rhs: expected_val,
-                    });
-                }
-                1 => {
-                    let eq_gk = build_eq_table_lsb_ext4(&pt[15..21]);
-                    let mut terms = Vec::with_capacity(54);
-                    let two = Ext4::from_bb(2);
-                    for g in 0..18 {
-                        let g_bits = bits_to_ext4(g, 5);
-                        terms.push(LinearTermExt4::PointEval {
-                            subtable: M0_CONV_SILU,
-                            point: concat_pts(&[
-                                &pt[..11],
-                                &[Ext4::ZERO, Ext4::ZERO],
-                                &pt[11..15],
-                                &g_bits,
-                            ]),
-                            weight: two.mul(eq_gk[3 * g]),
-                        });
-                        terms.push(LinearTermExt4::PointEval {
-                            subtable: M0_CONV_SILU,
-                            point: concat_pts(&[
-                                &pt[..11],
-                                &[Ext4::ONE, Ext4::ZERO],
-                                &pt[11..15],
-                                &g_bits,
-                            ]),
-                            weight: two.mul(eq_gk[3 * g + 1]),
-                        });
-                        terms.push(LinearTermExt4::PointEval {
-                            subtable: M0_Y_WY,
-                            point: concat_pts(&[&pt[..15], &g_bits]),
-                            weight: eq_gk[3 * g + 2],
-                        });
-                    }
-                    onl_cl[0].push(JointLinearClaimExt4 {
-                        terms,
-                        rhs: expected_val,
-                    });
-                }
-                _ => {
-                    let two = Ext4::from_bb(2);
-                    let (h1, h2, h3) = (pt[9], pt[10], pt[11]);
-                    let w_q = two.mul(Ext4::ONE.sub(h3));
-                    let w_k = two.mul(h3).mul(Ext4::ONE.sub(h2)).mul(Ext4::ONE.sub(h1));
-                    onl_cl[1].push(JointLinearClaimExt4 {
-                        terms: vec![
-                            LinearTermExt4::PointEval {
-                                subtable: M1_Q_RAW,
-                                point: concat_pts(&[&pt[..11], &pt[12..19]]),
-                                weight: w_q,
-                            },
-                            LinearTermExt4::PointEval {
-                                subtable: M1_K_RAW,
-                                point: concat_pts(&[&pt[..9], &pt[12..19]]),
-                                weight: w_k,
-                            },
-                        ],
-                        rhs: expected_val,
-                    });
-                }
+    fn discharge_rms_xin(
+        g_idx: usize,
+        pt: &[Ext10],
+        expected_val: Ext10,
+        onl_cl: &mut [Vec<JointLinearClaimExt10>; 4],
+    ) {
+        match g_idx {
+            0 => {
+                let s5 = pt[19];
+                let pt19 = pt[..19].to_vec();
+                onl_cl[2].push(JointLinearClaimExt10 {
+                    terms: vec![
+                        LinearTermExt10::PointEval {
+                            subtable: M2_H_IN,
+                            point: pt19.clone(),
+                            weight: Ext10::ONE.sub(s5),
+                        },
+                        LinearTermExt10::PointEval {
+                            subtable: M2_H_MID,
+                            point: pt19,
+                            weight: s5,
+                        },
+                    ],
+                    rhs: expected_val,
+                });
             }
-        };
+            1 => {
+                let eq_gk = build_eq_table_lsb_ext10(&pt[15..21]);
+                let mut terms = Vec::with_capacity(54);
+                let two = Ext10::from_bb(2);
+                for g in 0..18 {
+                    let g_bits = bits_to_ext10(g, 5);
+                    terms.push(LinearTermExt10::PointEval {
+                        subtable: M0_CONV_SILU,
+                        point: concat_pts(&[
+                            &pt[..11],
+                            &[Ext10::ZERO, Ext10::ZERO],
+                            &pt[11..15],
+                            &g_bits,
+                        ]),
+                        weight: two.mul(eq_gk[3 * g]),
+                    });
+                    terms.push(LinearTermExt10::PointEval {
+                        subtable: M0_CONV_SILU,
+                        point: concat_pts(&[
+                            &pt[..11],
+                            &[Ext10::ONE, Ext10::ZERO],
+                            &pt[11..15],
+                            &g_bits,
+                        ]),
+                        weight: two.mul(eq_gk[3 * g + 1]),
+                    });
+                    terms.push(LinearTermExt10::PointEval {
+                        subtable: M0_Y_WY,
+                        point: concat_pts(&[&pt[..15], &g_bits]),
+                        weight: eq_gk[3 * g + 2],
+                    });
+                }
+                onl_cl[0].push(JointLinearClaimExt10 {
+                    terms,
+                    rhs: expected_val,
+                });
+            }
+            _ => {
+                let two = Ext10::from_bb(2);
+                let (h1, h2, h3) = (pt[9], pt[10], pt[11]);
+                let w_q = two.mul(Ext10::ONE.sub(h3));
+                let w_k = two.mul(h3).mul(Ext10::ONE.sub(h2)).mul(Ext10::ONE.sub(h1));
+                onl_cl[1].push(JointLinearClaimExt10 {
+                    terms: vec![
+                        LinearTermExt10::PointEval {
+                            subtable: M1_Q_RAW,
+                            point: concat_pts(&[&pt[..11], &pt[12..19]]),
+                            weight: w_q,
+                        },
+                        LinearTermExt10::PointEval {
+                            subtable: M1_K_RAW,
+                            point: concat_pts(&[&pt[..9], &pt[12..19]]),
+                            weight: w_k,
+                        },
+                    ],
+                    rhs: expected_val,
+                });
+            }
+        }
+    }
 
     for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
         let b = cfg.grp * RGRP_STRIDE;
         let mf = cfg.log_d + cfg.m_row;
         let mr = cfg.m_row;
+        let log_d = cfg.log_d;
         let specs = [
             ["ss_rms0_sq", "ss_rms0_p4u", "ss_rms0_p2r", "ss_rms0_xrho"],
             ["ss_rms1_sq", "ss_rms1_p4u", "ss_rms1_p2r", "ss_rms1_xrho"],
@@ -8377,319 +6974,377 @@ fn prove_full_24l_qwen35_turn_inner(
         ][g_idx];
         let xin_vec = build_rms_xin_vec(g_idx);
 
-        // (a) `sq`: `X_IN * X_IN == 16 * (SQLO + 8192 * SQHI) + RSQ`
-        let z_sq = tr.squeeze_ext4_vec(b"rmssq_z", mf, true);
-        let _ = push_eval(
-            3,
-            b + RGRP_SQLO,
-            z_sq.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_SQHI,
-            z_sq.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_RSQ,
-            z_sq.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (prf_sq, rho_sq, ch_sq, l_sq, _, term_sq) = prove_gmask_einsum_par_ext4(
-            &xin_vec, &xin_vec, mf, 0, &z_sq, &gmask, specs[0], &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_sq);
-        discharge_rms_xin(g_idx, &ch_sq, l_sq, &mut online_claims);
-        let (ws0, wa0) = GMaskExt4::build_spec_weights(&gm_specs, specs[0], &ch_sq);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &ws0,
-            prf_sq.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &wa0,
-            rho_sq,
-            term_sq.sub(eq_mle_ext4(&z_sq, &ch_sq).mul(l_sq).mul(l_sq)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf: prf_sq,
-            left_at_r: l_sq,
+        // sq:
+        let z_sq = z_tr.squeeze_ext10_vec(b"rmssq_z", mf, true);
+        let sqlo = eval_init(3, b + RGRP_SQLO, &z_sq, &mut init_evs);
+        let sqhi = eval_init(3, b + RGRP_SQHI, &z_sq, &mut init_evs);
+        let rsq = eval_init(3, b + RGRP_RSQ, &z_sq, &mut init_evs);
+        ein_inputs.push(EinSumProverInput {
+            left_tab: xin_vec.clone(),
+            right_tab: xin_vec.clone(),
+            mu_s: mf,
+            kappa: 0,
+            z_s: z_sq.clone(),
+            spec_name: specs[0].to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_SQLO,
+                z_sq.clone(),
+                sqlo,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_SQHI,
+                z_sq.clone(),
+                sqhi,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_RSQ,
+                z_sq.clone(),
+                rsq,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_sq,
+                term,
+                ..
+            } = sol;
+            discharge_rms_xin(g_idx, &ch, l_sq, &mut tc.online_claims);
+            let (ws, wa) = GMaskExt10::build_spec_weights(gm_specs_ref, specs[0], &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &ws,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &wa,
+                rho,
+                term.sub(eq_mle_ext10(&z_sq, &ch).mul(l_sq).mul(l_sq)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_sq,
+            });
+        }));
 
-        // (b) `p4u`: `POW4 * UMS == MS_LO + 8192 * MS_HI - RNORM`
-        let z_p4 = tr.squeeze_ext4_vec(b"rmsp4_z", mr, true);
-        let _ = push_eval(
-            3,
-            b + RGRP_MS_LO,
-            z_p4.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_MS_HI,
-            z_p4.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_RNORM,
-            z_p4.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let p4_ext: Vec<Ext4> = m3[b + RGRP_POW4]
+        // p4u:
+        let z_p4 = z_tr.squeeze_ext10_vec(b"rmsp4_z", mr, true);
+        let mslo = eval_init(3, b + RGRP_MS_LO, &z_p4, &mut init_evs);
+        let mshi = eval_init(3, b + RGRP_MS_HI, &z_p4, &mut init_evs);
+        let rn = eval_init(3, b + RGRP_RNORM, &z_p4, &mut init_evs);
+        let p4_ext: Vec<Ext10> = m3[b + RGRP_POW4]
             .iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let um_ext: Vec<Ext4> = m3[b + RGRP_UMS].iter().map(|&v| Ext4::from_bb(v)).collect();
-        let (prf_p4, rho_p4, ch_p4, l_p4, _, term_p4) =
-            prove_gmask_einsum_par_ext4(&p4_ext, &um_ext, mr, 0, &z_p4, &gmask, specs[1], &mut tr);
-        tr.absorb_ext4(b"ss_lr", l_p4);
-        online_claims[3].push(JointLinearClaimExt4::point_eval(
-            b + RGRP_POW4,
-            ch_p4.clone(),
-            l_p4,
-        ));
-        let um_ev = push_eval(
-            3,
-            b + RGRP_UMS,
-            ch_p4.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let (ws1, wa1) = GMaskExt4::build_spec_weights(&gm_specs, specs[1], &ch_p4);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &ws1,
-            prf_p4.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &wa1,
-            rho_p4,
-            term_p4.sub(eq_mle_ext4(&z_p4, &ch_p4).mul(l_p4).mul(um_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf: prf_p4,
-            left_at_r: l_p4,
-        });
-
-        // (c) `p2r`: `POW2 * (RHO_LO + 4096 * RHO_HI) == RMLUT + HPOW2 - RRHO`
-        let z_p2 = tr.squeeze_ext4_vec(b"rmsp2_z", mr, true);
-        let _ = push_eval(
-            3,
-            b + RGRP_RMLUT,
-            z_p2.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_HPOW2,
-            z_p2.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_RRHO,
-            z_p2.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let p2_ext: Vec<Ext4> = m3[b + RGRP_POW2]
+        let um_ext: Vec<Ext10> = m3[b + RGRP_UMS]
             .iter()
-            .map(|&v| Ext4::from_bb(v))
+            .map(|&v| Ext10::from_bb(v))
             .collect();
-        let rho_row_ext: Vec<Ext4> = (0..(1usize << mr))
-            .map(|r| Ext4::from_bb(m3[b + RGRP_RHO_LO][r] + 4096 * m3[b + RGRP_RHO_HI][r]))
-            .collect();
-        let (prf_p2, rho_p2, ch_p2, l_p2, _, term_p2) = prove_gmask_einsum_par_ext4(
-            &p2_ext,
-            &rho_row_ext,
-            mr,
-            0,
-            &z_p2,
-            &gmask,
-            specs[2],
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_p2);
-        online_claims[3].push(JointLinearClaimExt4::point_eval(
-            b + RGRP_POW2,
-            ch_p2.clone(),
-            l_p2,
-        ));
-        let rlo_ev = push_eval(
-            3,
-            b + RGRP_RHO_LO,
-            ch_p2.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let rhi_ev = push_eval(
-            3,
-            b + RGRP_RHO_HI,
-            ch_p2.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let rho_ev = rlo_ev.add(rhi_ev.scale_bb(4096));
-        let (ws2, wa2) = GMaskExt4::build_spec_weights(&gm_specs, specs[2], &ch_p2);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &ws2,
-            prf_p2.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &wa2,
-            rho_p2,
-            term_p2.sub(eq_mle_ext4(&z_p2, &ch_p2).mul(l_p2).mul(rho_ev)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf: prf_p2,
-            left_at_r: l_p2,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: p4_ext,
+            right_tab: um_ext,
+            mu_s: mr,
+            kappa: 0,
+            z_s: z_p4.clone(),
+            spec_name: specs[1].to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_MS_LO,
+                z_p4.clone(),
+                mslo,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_MS_HI,
+                z_p4.clone(),
+                mshi,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_RNORM,
+                z_p4.clone(),
+                rn,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_p4,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_POW4,
+                ch.clone(),
+                l_p4,
+            ));
+            let um_ev = tc.push_term_eval(&mats_all, 3, b + RGRP_UMS, ch.clone());
+            let (ws, wa) = GMaskExt10::build_spec_weights(gm_specs_ref, specs[1], &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &ws,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &wa,
+                rho,
+                term.sub(eq_mle_ext10(&z_p4, &ch).mul(l_p4).mul(um_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_p4,
+            });
+        }));
 
-        // (d) `xrho`: `X_IN * RHO == 2048 * UQ9 + RU - 1024 * act_row`
-        let z_xr = tr.squeeze_ext4_vec(b"rmsxr_z", mf, true);
-        let _ = push_eval(
-            3,
-            b + RGRP_UQ9,
-            z_xr.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            3,
-            b + RGRP_RU,
-            z_xr.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let rho_full_ext: Vec<Ext4> = (0..(1usize << mf))
+        // p2r:
+        let z_p2 = z_tr.squeeze_ext10_vec(b"rmsp2_z", mr, true);
+        let rm_ev = eval_init(3, b + RGRP_RMLUT, &z_p2, &mut init_evs);
+        let hp_ev = eval_init(3, b + RGRP_HPOW2, &z_p2, &mut init_evs);
+        let rr_ev = eval_init(3, b + RGRP_RRHO, &z_p2, &mut init_evs);
+        let p2_ext: Vec<Ext10> = m3[b + RGRP_POW2]
+            .iter()
+            .map(|&v| Ext10::from_bb(v))
+            .collect();
+        let rho_row_ext: Vec<Ext10> = (0..(1usize << mr))
+            .map(|r| Ext10::from_bb(m3[b + RGRP_RHO_LO][r] + 4096 * m3[b + RGRP_RHO_HI][r]))
+            .collect();
+        ein_inputs.push(EinSumProverInput {
+            left_tab: p2_ext,
+            right_tab: rho_row_ext.clone(),
+            mu_s: mr,
+            kappa: 0,
+            z_s: z_p2.clone(),
+            spec_name: specs[2].to_string(),
+        });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_RMLUT,
+                z_p2.clone(),
+                rm_ev,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_HPOW2,
+                z_p2.clone(),
+                hp_ev,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_RRHO,
+                z_p2.clone(),
+                rr_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_p2,
+                term,
+                ..
+            } = sol;
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_POW2,
+                ch.clone(),
+                l_p2,
+            ));
+            let rlo = tc.push_term_eval(&mats_all, 3, b + RGRP_RHO_LO, ch.clone());
+            let rhi = tc.push_term_eval(&mats_all, 3, b + RGRP_RHO_HI, ch.clone());
+            let rho_ev = rlo.add(rhi.scale_bb(4096));
+            let (ws, wa) = GMaskExt10::build_spec_weights(gm_specs_ref, specs[2], &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &ws,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &wa,
+                rho,
+                term.sub(eq_mle_ext10(&z_p2, &ch).mul(l_p2).mul(rho_ev)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_p2,
+            });
+        }));
+
+        // xrho:
+        let z_xr = z_tr.squeeze_ext10_vec(b"rmsxr_z", mf, true);
+        let uq_ev = eval_init(3, b + RGRP_UQ9, &z_xr, &mut init_evs);
+        let ru_ev = eval_init(3, b + RGRP_RU, &z_xr, &mut init_evs);
+        let rho_full_ext: Vec<Ext10> = (0..(1usize << mf))
             .into_par_iter()
-            .map(|idx| rho_row_ext[idx >> cfg.log_d])
+            .map(|idx| rho_row_ext[idx >> log_d])
             .collect();
-        let (prf_xr, rho_xr, ch_xr, l_xr, _, term_xr) = prove_gmask_einsum_par_ext4(
-            &xin_vec,
-            &rho_full_ext,
-            mf,
-            0,
-            &z_xr,
-            &gmask,
-            specs[3],
-            &mut tr,
-        );
-        tr.absorb_ext4(b"ss_lr", l_xr);
-        discharge_rms_xin(g_idx, &ch_xr, l_xr, &mut online_claims);
-        let r_row_pt = ch_xr[cfg.log_d..].to_vec();
-        let rlo2 = push_eval(
-            3,
-            b + RGRP_RHO_LO,
-            r_row_pt.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let rhi2 = push_eval(
-            3,
-            b + RGRP_RHO_HI,
-            r_row_pt,
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let rho_ev2 = rlo2.add(rhi2.scale_bb(4096));
-        let (ws3, wa3) = GMaskExt4::build_spec_weights(&gm_specs, specs[3], &ch_xr);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
-            gm_limb_ids,
-            &ws3,
-            prf_xr.gmask_sum,
-        ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            Vec::new(),
-            gm_limb_ids,
-            &wa3,
-            rho_xr,
-            term_xr.sub(eq_mle_ext4(&z_xr, &ch_xr).mul(l_xr).mul(rho_ev2)),
-        ));
-        sec_sec_proofs.push(SecSecEinSumOpening {
-            prf: prf_xr,
-            left_at_r: l_xr,
+        ein_inputs.push(EinSumProverInput {
+            left_tab: xin_vec,
+            right_tab: rho_full_ext,
+            mu_s: mf,
+            kappa: 0,
+            z_s: z_xr.clone(),
+            spec_name: specs[3].to_string(),
         });
+        ein_finishes.push(Box::new(move |sol, tc| {
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_UQ9,
+                z_xr.clone(),
+                uq_ev,
+            ));
+            tc.online_claims[3].push(JointLinearClaimExt10::point_eval(
+                b + RGRP_RU,
+                z_xr.clone(),
+                ru_ev,
+            ));
+            let SolvedEinSumExt10 {
+                prf,
+                rho,
+                challenges: ch,
+                left_at_r: l_xr,
+                term,
+                ..
+            } = sol;
+            discharge_rms_xin(g_idx, &ch, l_xr, &mut tc.online_claims);
+            let r_row_pt = ch[log_d..].to_vec();
+            let rlo2 = tc.push_term_eval(&mats_all, 3, b + RGRP_RHO_LO, r_row_pt.clone());
+            let rhi2 = tc.push_term_eval(&mats_all, 3, b + RGRP_RHO_HI, r_row_pt);
+            let rho_ev2 = rlo2.add(rhi2.scale_bb(4096));
+            let (ws, wa) = GMaskExt10::build_spec_weights(gm_specs_ref, specs[3], &ch);
+            tc.online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
+                gm_limb_ids,
+                &ws,
+                prf.gmask_sum,
+            ));
+            tc.online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                Vec::new(),
+                gm_limb_ids,
+                &wa,
+                rho,
+                term.sub(eq_mle_ext10(&z_xr, &ch).mul(l_xr).mul(rho_ev2)),
+            ));
+            tc.sec_sec_proofs.push(SecSecEinSumOpening {
+                prf,
+                left_at_r: l_xr,
+            });
+        }));
     }
 
-    // Step E: Direct Zero-Round Linear Welds (`embed_tokens`, padding guards, `ST_H_IN == ST_H_CARRY` cross-layer weld,
-    // `h_mid`, `h_out`, RMSNorm block/mean-sq/`DIFF_RHO`, GDN `SP_IN`/`GAMMA` diag, GQA softmax row sums):
-    // E1. `embed_tokens` <-> `M2_H_CARRY[b=0]`:
+    // Step F: Direct Zero-Round Linear Welds (squeeze `z_*` from `z_tr`, push init evals to `init_evs`):
+    let z_dt = z_tr.squeeze_ext10_vec(b"emb_zdt", 14, true);
+    let h0_pt = concat_pts(&[&z_dt, &bits_to_ext10(0, 5)]);
+    let h0_ev = eval_init(2, M2_H_CARRY, &h0_pt, &mut init_evs);
+
+    let z_pad = z_tr.squeeze_ext10_vec(b"pad_zdt", 14, true);
+    let g_pad = z_tr.squeeze_ext10(b"pad_gam", true);
+    let z_weld = z_tr.squeeze_ext10_vec(b"xlayer_zweld", 19, true);
+
+    let z_r1 = z_tr.squeeze_ext10_vec(b"res1_z", 19, true);
+    let hm_ev = eval_init(2, M2_H_MID, &z_r1, &mut init_evs);
+    let eq_zl_r1 = build_eq_table_lsb_ext10(&z_r1[14..19]);
+    let mut hin_val = Ext10::ZERO;
+    let mut hin_terms = Vec::with_capacity(24);
+    for (l, &eq_l) in eq_zl_r1[..24].iter().enumerate() {
+        let pt = concat_pts(&[&z_r1[..14], &bits_to_ext10(l, 5)]);
+        hin_val = hin_val.add(eq_l.mul(mle_eval_bb_at_ext10(&m2[M2_H_IN], &pt)));
+        hin_terms.push(LinearTermExt10::PointEval {
+            subtable: M2_H_IN,
+            point: pt,
+            weight: eq_l,
+        });
+    }
+    init_evs.push(hin_val);
+
+    let mut gdn_val = Ext10::ZERO;
+    let mut gdn_terms = Vec::with_capacity(18);
+    for (g, &l) in GDN_LAYER_INDICES.iter().enumerate() {
+        let pt = concat_pts(&[&z_r1[..14], &bits_to_ext10(g, 5)]);
+        gdn_val = gdn_val.add(eq_zl_r1[l].mul(mle_eval_bb_at_ext10(&m0[M0_ATTN_OUT], &pt)));
+        gdn_terms.push(LinearTermExt10::PointEval {
+            subtable: M0_ATTN_OUT,
+            point: pt,
+            weight: eq_zl_r1[l],
+        });
+    }
+    init_evs.push(gdn_val);
+
+    let mut gqa_val = Ext10::ZERO;
+    let mut gqa_terms = Vec::with_capacity(6);
+    for (q, &l) in GQA_LAYER_INDICES.iter().enumerate() {
+        let pt = concat_pts(&[&z_r1[..14], &bits_to_ext10(q, 3)]);
+        gqa_val = gqa_val.add(eq_zl_r1[l].mul(mle_eval_bb_at_ext10(&m1[M1_ATTN_OUT], &pt)));
+        gqa_terms.push(LinearTermExt10::PointEval {
+            subtable: M1_ATTN_OUT,
+            point: pt,
+            weight: eq_zl_r1[l],
+        });
+    }
+    init_evs.push(gqa_val);
+
+    let z_r2 = z_tr.squeeze_ext10_vec(b"res2_z", 19, true);
+
+    let mut rms_z_triples = Vec::with_capacity(3);
+    for cfg in RMS_CFGS {
+        let mb = cfg.log_d - 4 + cfg.m_row;
+        let mr = cfg.m_row;
+        let z_kr = z_tr.squeeze_ext10_vec(b"rmsb_z", mb, true);
+        let z_ms = z_tr.squeeze_ext10_vec(b"rmsms_z", mr, true);
+        let z_dr = z_tr.squeeze_ext10_vec(b"rmsdr_z", mr, true);
+        rms_z_triples.push((z_kr, z_ms, z_dr));
+    }
+
+    let z13_spin = z_tr.squeeze_ext10_vec(b"spin_z", 13, true);
+    let spin_ev = eval_init(0, M0_SP_IN, &z13_spin, &mut init_evs);
+    let a_ev_spin = eval_init(0, M0_A_PROJ, &z13_spin, &mut init_evs);
+    let dt_pt = concat_pts(&[&z13_spin[..4], &z13_spin[8..13]]);
+    let dt_ev = weights.eval_subtable_point(WST_GDN_DT, &dt_pt);
+    init_evs.push(dt_ev);
+
+    let z_gd = z_tr.squeeze_ext10_vec(b"gmd_z", 13, true);
+    let z10_sm = z_tr.squeeze_ext10_vec(b"smrow_z", 10, true);
+
+    // Record `z_tr` parallel squeeze turn on `tr`, then run ALL 64 `BlindedEinSumExt10`s in 22 lockstep rounds!
+    assert_eq!(ein_inputs.len(), 64);
+    tr.record_parallel_squeeze_turn(z_tr.oracle_calls() - base_z_oracle);
+    let solved_einsums = prove_lockstep_einsum_batch_ext10(ein_inputs, &init_evs, &gmask, &mut tr);
+
+    // Execute all 64 terminal closures in exact order `0..64`:
+    for (fin, sol) in ein_finishes.into_iter().zip(solved_einsums) {
+        fin(sol, &mut tctx);
+    }
+
+    // Append Step F claims in exact Verifier order:
     {
-        let z_dt = tr.squeeze_ext4_vec(b"emb_zdt", 14, true);
-        let h0_ev = push_eval(
-            2,
-            M2_H_CARRY,
-            concat_pts(&[&z_dt, &bits_to_ext4(0, 5)]),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let eq_t = build_eq_table_lsb_ext4(&z_dt[10..14]);
-        let scale_emb_bb = Ext4::from_bb((S_RES / S_W) as u32);
+        tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(M2_H_CARRY, h0_pt, h0_ev));
+        let eq_t = build_eq_table_lsb_ext10(&z_dt[10..14]);
+        let scale_emb_bb = Ext10::from_bb((S_RES / S_W) as u32);
         let mut emb_terms = Vec::with_capacity(16);
         for (t, &tid) in prompt_tokens.iter().enumerate() {
             emb_terms.push((
                 WST_EMBED,
-                concat_pts(&[&z_dt[..10], &bits_to_ext4(tid as usize, 18)]),
+                concat_pts(&[&z_dt[..10], &bits_to_ext10(tid as usize, 18)]),
                 scale_emb_bb.mul(eq_t[t]),
             ));
         }
-        weight_claims.push(PublicWeightClaim24L {
+        tctx.weight_claims.push(PublicWeightClaim24L {
             terms: emb_terms,
             rhs: h0_ev,
         });
     }
-
-    // E2. Padding-zero guards on `M2_H_IN[25..32]`, `M2_H_CARRY[25..32]`, `M2_H_MID[24..32]`:
     {
-        let z_pad = tr.squeeze_ext4_vec(b"pad_zdt", 14, true);
-        let g_pad = tr.squeeze_ext4(b"pad_gam", true);
         let mut terms_pad = Vec::with_capacity(22);
-        let mut gp = Ext4::ONE;
+        let mut gp = Ext10::ONE;
         for b_idx in 25..32 {
-            let pt = concat_pts(&[&z_pad, &bits_to_ext4(b_idx, 5)]);
-            terms_pad.push(LinearTermExt4::PointEval {
+            let pt = concat_pts(&[&z_pad, &bits_to_ext10(b_idx, 5)]);
+            terms_pad.push(LinearTermExt10::PointEval {
                 subtable: M2_H_IN,
                 point: pt.clone(),
                 weight: gp,
             });
             gp = gp.mul(g_pad);
-            terms_pad.push(LinearTermExt4::PointEval {
+            terms_pad.push(LinearTermExt10::PointEval {
                 subtable: M2_H_CARRY,
                 point: pt,
                 weight: gp,
@@ -8697,335 +7352,268 @@ fn prove_full_24l_qwen35_turn_inner(
             gp = gp.mul(g_pad);
         }
         for l_idx in 24..32 {
-            let pt = concat_pts(&[&z_pad, &bits_to_ext4(l_idx, 5)]);
-            terms_pad.push(LinearTermExt4::PointEval {
+            let pt = concat_pts(&[&z_pad, &bits_to_ext10(l_idx, 5)]);
+            terms_pad.push(LinearTermExt10::PointEval {
                 subtable: M2_H_MID,
                 point: pt,
                 weight: gp,
             });
             gp = gp.mul(g_pad);
         }
-        online_claims[2].push(JointLinearClaimExt4 {
+        tctx.online_claims[2].push(JointLinearClaimExt10 {
             terms: terms_pad,
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
     }
-
-    // E3. Zero-Gap Cross-Layer Residual Continuity Weld (`M2_H_IN(z_weld) - M2_H_CARRY(z_weld) == 0`):
     {
-        let z_weld = tr.squeeze_ext4_vec(b"xlayer_zweld", 19, true);
-        online_claims[2].push(JointLinearClaimExt4 {
+        tctx.online_claims[2].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M2_H_IN,
                     point: z_weld.clone(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M2_H_CARRY,
                     point: z_weld,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
     }
-
-    // E4. Residual Add 1 (`H_MID == H_IN_24 + GDN_ATTN_OUT + GQA_ATTN_OUT` across all 24 layers):
     {
-        let z_r1 = tr.squeeze_ext4_vec(b"res1_z", 19, true);
-        let _ = push_eval(
-            2,
-            M2_H_MID,
-            z_r1.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let eq_zl = build_eq_table_lsb_ext4(&z_r1[14..19]);
-
-        let mut hin_val = Ext4::ZERO;
-        let mut hin_terms = Vec::with_capacity(24);
-        for (l, &eq_l) in eq_zl[..24].iter().enumerate() {
-            let pt = concat_pts(&[&z_r1[..14], &bits_to_ext4(l, 5)]);
-            hin_val = hin_val.add(eq_l.mul(mle_eval_bb_at_ext4(&m2[M2_H_IN], &pt)));
-            hin_terms.push(LinearTermExt4::PointEval {
-                subtable: M2_H_IN,
-                point: pt,
-                weight: eq_l,
-            });
-        }
-        tr.absorb_ext4(b"res1_hin", hin_val);
-        linear_point_evals.push(hin_val);
-        online_claims[2].push(JointLinearClaimExt4 {
+        tctx.online_claims[2].push(JointLinearClaimExt10::point_eval(M2_H_MID, z_r1, hm_ev));
+        tctx.online_claims[2].push(JointLinearClaimExt10 {
             terms: hin_terms,
             rhs: hin_val,
         });
-
-        let mut gdn_val = Ext4::ZERO;
-        let mut gdn_terms = Vec::with_capacity(18);
-        for (g, &l) in GDN_LAYER_INDICES.iter().enumerate() {
-            let pt = concat_pts(&[&z_r1[..14], &bits_to_ext4(g, 5)]);
-            gdn_val = gdn_val.add(eq_zl[l].mul(mle_eval_bb_at_ext4(&m0[M0_ATTN_OUT], &pt)));
-            gdn_terms.push(LinearTermExt4::PointEval {
-                subtable: M0_ATTN_OUT,
-                point: pt,
-                weight: eq_zl[l],
-            });
-        }
-        tr.absorb_ext4(b"res1_gdn", gdn_val);
-        linear_point_evals.push(gdn_val);
-        online_claims[0].push(JointLinearClaimExt4 {
+        tctx.online_claims[0].push(JointLinearClaimExt10 {
             terms: gdn_terms,
             rhs: gdn_val,
         });
-
-        let mut gqa_val = Ext4::ZERO;
-        let mut gqa_terms = Vec::with_capacity(6);
-        for (q, &l) in GQA_LAYER_INDICES.iter().enumerate() {
-            let pt = concat_pts(&[&z_r1[..14], &bits_to_ext4(q, 3)]);
-            gqa_val = gqa_val.add(eq_zl[l].mul(mle_eval_bb_at_ext4(&m1[M1_ATTN_OUT], &pt)));
-            gqa_terms.push(LinearTermExt4::PointEval {
-                subtable: M1_ATTN_OUT,
-                point: pt,
-                weight: eq_zl[l],
-            });
-        }
-        tr.absorb_ext4(b"res1_gqa", gqa_val);
-        linear_point_evals.push(gqa_val);
-        online_claims[1].push(JointLinearClaimExt4 {
+        tctx.online_claims[1].push(JointLinearClaimExt10 {
             terms: gqa_terms,
             rhs: gqa_val,
         });
     }
-
-    // E5. Residual Add 2 (`ST_H_CARRY[l + 1] == H_MID[l] + MLP_OUT[l]` across all 24 layers):
     {
-        let z_r2 = tr.squeeze_ext4_vec(b"res2_z", 19, true);
-        let eq_zl = build_eq_table_lsb_ext4(&z_r2[14..19]);
+        let eq_zl = build_eq_table_lsb_ext10(&z_r2[14..19]);
         let mut terms_r2 = Vec::with_capacity(26);
         for (l, &eq_l) in eq_zl[..24].iter().enumerate() {
-            terms_r2.push(LinearTermExt4::PointEval {
+            terms_r2.push(LinearTermExt10::PointEval {
                 subtable: M2_H_CARRY,
-                point: concat_pts(&[&z_r2[..14], &bits_to_ext4(l + 1, 5)]),
+                point: concat_pts(&[&z_r2[..14], &bits_to_ext10(l + 1, 5)]),
                 weight: eq_l,
             });
         }
-        terms_r2.push(LinearTermExt4::PointEval {
+        terms_r2.push(LinearTermExt10::PointEval {
             subtable: M2_H_MID,
             point: z_r2.clone(),
-            weight: Ext4::ONE.neg(),
+            weight: Ext10::ONE.neg(),
         });
-        terms_r2.push(LinearTermExt4::PointEval {
+        terms_r2.push(LinearTermExt10::PointEval {
             subtable: M2_MLP_OUT,
             point: z_r2,
-            weight: Ext4::ONE.neg(),
+            weight: Ext10::ONE.neg(),
         });
-        online_claims[2].push(JointLinearClaimExt4 {
+        tctx.online_claims[2].push(JointLinearClaimExt10 {
             terms: terms_r2,
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
     }
-
-    // E6. RMSNorm Block-16 Sum, Row Mean-Square, & `DIFF_RHO` for all 3 groups:
-    let half_ext = Ext4::from_bb(INV2_BB);
-    for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
+    let half_ext = Ext10::from_bb(INV2_BB);
+    for ((g_idx, cfg), (z_kr, z_ms, z_dr)) in RMS_CFGS.iter().enumerate().zip(rms_z_triples) {
         let b = cfg.grp * RGRP_STRIDE;
-        let mb = cfg.log_d - 4 + cfg.m_row;
-        let mr = cfg.m_row;
         let n_blk = 1u32 << (cfg.log_d - 4);
         let div_ms = (1u32 << cfg.log_d) / 32;
-
-        let z_kr = tr.squeeze_ext4_vec(b"rmsb_z", mb, true);
         let z_sq_half = concat_pts(&[&[half_ext; 4], &z_kr]);
-        online_claims[3].push(JointLinearClaimExt4 {
+        tctx.online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_SQLO,
                     point: z_sq_half.clone(),
-                    weight: Ext4::from_bb(16),
+                    weight: Ext10::from_bb(16),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_SQHI,
                     point: z_sq_half,
-                    weight: Ext4::from_bb(16 * 8192),
+                    weight: Ext10::from_bb(16 * 8192),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_LO,
                     point: z_kr.clone(),
-                    weight: Ext4::from_bb(32).neg(),
+                    weight: Ext10::from_bb(32).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_HI,
                     point: z_kr.clone(),
-                    weight: Ext4::from_bb(32 * 8192).neg(),
+                    weight: Ext10::from_bb(32 * 8192).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RB128,
                     point: z_kr,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
-
-        let z_ms = tr.squeeze_ext4_vec(b"rmsms_z", mr, true);
         let halfs_k = vec![half_ext; cfg.log_d - 4];
         let z_b_half = concat_pts(&[&halfs_k, &z_ms]);
         let act_r = eval_rms_group_act_mle(g_idx, &z_ms);
-        online_claims[3].push(JointLinearClaimExt4 {
+        tctx.online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_LO,
                     point: z_b_half.clone(),
-                    weight: Ext4::from_bb(n_blk),
+                    weight: Ext10::from_bb(n_blk),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_HI,
                     point: z_b_half,
-                    weight: Ext4::from_bb(n_blk * 8192),
+                    weight: Ext10::from_bb(n_blk * 8192),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_MS_LO,
                     point: z_ms.clone(),
-                    weight: Ext4::from_bb(div_ms).neg(),
+                    weight: Ext10::from_bb(div_ms).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_MS_HI,
                     point: z_ms.clone(),
-                    weight: Ext4::from_bb(div_ms * 8192).neg(),
+                    weight: Ext10::from_bb(div_ms * 8192).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RMS,
                     point: z_ms,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
             rhs: act_r.scale_bb(div_ms).neg(),
         });
-
-        let z_dr = tr.squeeze_ext4_vec(b"rmsdr_z", mr, true);
-        online_claims[3].push(JointLinearClaimExt4 {
+        tctx.online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_POW2,
                     point: z_dr.clone(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RRHO,
                     point: z_dr.clone(),
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_DIFF_RHO,
                     point: z_dr,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ONE,
+            rhs: Ext10::ONE,
         });
     }
-
-    // E7. GDN `SP_IN == A_PROJ + act_gdn * DT_BIAS` & `GAMMA[h, j, j, g] == 512 * act_gdn(g)`:
     {
-        let z13 = tr.squeeze_ext4_vec(b"spin_z", 13, true);
-        let _ = push_eval(
-            0,
+        tctx.online_claims[0].push(JointLinearClaimExt10::point_eval(
             M0_SP_IN,
-            z13.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let _ = push_eval(
-            0,
-            M0_A_PROJ,
-            z13.clone(),
-            &mut tr,
-            &mut linear_point_evals,
-            &mut online_claims,
-        );
-        let dt_pt = concat_pts(&[&z13[..4], &z13[8..13]]);
-        let dt_ev = weights.eval_subtable_point(WST_GDN_DT, &dt_pt);
-        tr.absorb_ext4(b"spin_dt", dt_ev);
-        linear_point_evals.push(dt_ev);
-        weight_claims.push(PublicWeightClaim24L::point_eval(WST_GDN_DT, dt_pt, dt_ev));
+            z13_spin.clone(),
+            spin_ev,
+        ));
+        tctx.online_claims[0].push(JointLinearClaimExt10::point_eval(
+            M0_A_PROJ, z13_spin, a_ev_spin,
+        ));
+        tctx.weight_claims
+            .push(PublicWeightClaim24L::point_eval(WST_GDN_DT, dt_pt, dt_ev));
 
-        let z_gd = tr.squeeze_ext4_vec(b"gmd_z", 13, true);
         let (zh, zj, zg) = (&z_gd[..4], &z_gd[4..8], &z_gd[8..13]);
-        let eq_zj = build_eq_table_lsb_ext4(zj);
-        let mut d_terms = Vec::with_capacity(16);
-        for (j, &eq_j) in eq_zj.iter().enumerate() {
-            let jb = bits_to_ext4(j, 4);
-            d_terms.push(LinearTermExt4::PointEval {
-                subtable: M0_GAMMA,
-                point: concat_pts(&[zh, &jb, &jb, zg]),
-                weight: eq_j,
-            });
-        }
-        online_claims[0].push(JointLinearClaimExt4 {
+        let eq_zj = build_eq_table_lsb_ext10(zj);
+        let d_terms: Vec<LinearTermExt10> = (0..16)
+            .map(|j| {
+                let jb = bits_to_ext10(j, 4);
+                LinearTermExt10::PointEval {
+                    subtable: M0_GAMMA,
+                    point: concat_pts(&[zh, &jb, &jb, zg]),
+                    weight: eq_zj[j],
+                }
+            })
+            .collect();
+        tctx.online_claims[0].push(JointLinearClaimExt10 {
             terms: d_terms,
             rhs: eval_lt_const_mle(zg, NUM_GDN_LAYERS).scale_bb(512),
         });
     }
-
-    // E8. GQA Softmax Row Sums (`16 * SEL_MAX(half^4, z10) == act_gqa` & `16 * E_SM(half^4, z10) - Z_SM(z10) == 0`):
     {
-        let z10 = tr.squeeze_ext4_vec(b"smrow_z", 10, true);
-        let z14_half = concat_pts(&[&[half_ext; 4], &z10]);
-        online_claims[1].push(JointLinearClaimExt4 {
-            terms: vec![LinearTermExt4::PointEval {
+        let z14_half = concat_pts(&[&[half_ext; 4], &z10_sm]);
+        tctx.online_claims[1].push(JointLinearClaimExt10 {
+            terms: vec![LinearTermExt10::PointEval {
                 subtable: M1_SEL_MAX,
                 point: z14_half.clone(),
-                weight: Ext4::from_bb(16),
+                weight: Ext10::from_bb(16),
             }],
-            rhs: eval_lt_const_mle(&z10[7..10], NUM_GQA_LAYERS),
+            rhs: eval_lt_const_mle(&z10_sm[7..10], NUM_GQA_LAYERS),
         });
-        online_claims[1].push(JointLinearClaimExt4 {
+        tctx.online_claims[1].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_E_SM,
                     point: z14_half,
-                    weight: Ext4::from_bb(16),
+                    weight: Ext10::from_bb(16),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM,
-                    point: z10.clone(),
-                    weight: Ext4::ONE.neg(),
+                    point: z10_sm.clone(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
-        online_claims[1].push(JointLinearClaimExt4 {
+        tctx.online_claims[1].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM,
-                    point: z10.clone(),
-                    weight: Ext4::ONE,
+                    point: z10_sm.clone(),
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM_M1,
-                    point: z10.clone(),
-                    weight: Ext4::ONE.neg(),
+                    point: z10_sm.clone(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: eval_lt_const_mle(&z10[7..10], NUM_GQA_LAYERS),
+            rhs: eval_lt_const_mle(&z10_sm[7..10], NUM_GQA_LAYERS),
         });
     }
 
-    // Step F: Open `WeightModelRoot24L` (`PublicWeightOpeningProof24L`) + 4-Matrix Online ZK WHIR Batch!
-    let weight_whir_proof = open_public_weight_whir_24l(weights, &weight_claims, &mut tr);
-    let online_whir_proof = open_whir_batch_ext4(
-        &[
-            (&mat0, &online_claims[0]),
-            (&mat1, &online_claims[1]),
-            (&mat2, &online_claims[2]),
-            (&mat3, &online_claims[3]),
+    absorb_terminal_einsum_batch(
+        &mut tr,
+        &tctx.term_evs,
+        &tctx.weight_matmul_proofs,
+        &tctx.sec_sec_proofs,
+    );
+
+    // Step G: Open `PublicWeightOpeningProof24L` + 4-Matrix Joint Online ZK WHIR Batch!
+    let weight_whir_proof = open_public_weight_whir_24l(weights, &tctx.weight_claims, &mut tr);
+    let online_whir_proof = open_online_whir_batch_24l(
+        &online_batch,
+        [
+            &tctx.online_claims[0],
+            &tctx.online_claims[1],
+            &tctx.online_claims[2],
+            &tctx.online_claims[3],
         ],
-        ONLINE_WHIR_T_QUERIES,
         &mut tr,
     );
+    debug_assert_eq!(
+        tr.interactive_rounds(),
+        FULL_24L_EXPECTED_INTERACTIVE_ROUNDS
+    );
+
+    let d1b_eval_count = d1b_evs.len() as u16;
+    let init_eval_count = init_evs.len() as u16;
+    let mut linear_point_evals =
+        Vec::with_capacity(d1b_evs.len() + init_evs.len() + tctx.term_evs.len());
+    linear_point_evals.extend_from_slice(&d1b_evs);
+    linear_point_evals.extend_from_slice(&init_evs);
+    linear_point_evals.extend_from_slice(&tctx.term_evs);
 
     let _ = wit.logits_i32;
     Ok(Full24LayerQwen35Receipt {
@@ -9033,25 +7621,27 @@ fn prove_full_24l_qwen35_turn_inner(
         prompt_tokens: *prompt_tokens,
         emitted_next_token_id: wit.emitted_token_id,
         claimed_max_logit: wit.claimed_max_logit,
-        online_roots,
-        range_d1b_proofs: final_range_proofs,
-        lut_d1b_proofs: [prf_silu, prf_sig, prf_sp, prf_en, prf_rsq],
-        weight_matmul_proofs,
-        pub_ind_proofs,
-        sec_sec_proofs,
+        online_tree_nonce,
+        online_joint_root,
+        range_d1b_proofs: all_d1b_proofs,
+        lut_d1b_proofs,
+        weight_matmul_proofs: tctx.weight_matmul_proofs,
+        pub_ind_proofs: tctx.pub_ind_proofs,
+        sec_sec_proofs: tctx.sec_sec_proofs,
+        d1b_eval_count,
+        init_eval_count,
         linear_point_evals,
         weight_whir_proof,
         online_whir_proof,
     })
 }
 
-fn eval_rms_group_act_mle(g_idx: usize, z_row: &[Ext4]) -> Ext4 {
+fn eval_rms_group_act_mle(g_idx: usize, z_row: &[Ext10]) -> Ext10 {
     match g_idx {
         0 => {
-            // `z_row` = `[z_t (4), z_slot (6)]`: `slot in 0..25` (`bit 5 == 0`) or `slot in 32..56` (`bit 5 == 1, slot[0..5] < 24`)!
             let s5 = z_row[9];
             let s_lo = &z_row[4..9];
-            Ext4::ONE
+            Ext10::ONE
                 .sub(s5)
                 .mul(eval_lt_const_mle(s_lo, 25))
                 .add(s5.mul(eval_lt_const_mle(s_lo, 24)))
@@ -9062,43 +7652,40 @@ fn eval_rms_group_act_mle(g_idx: usize, z_row: &[Ext4]) -> Ext4 {
 }
 
 #[inline]
-fn ext4_is_canonical(x: Ext4) -> bool {
-    x.0[0] < P_U32 && x.0[1] < P_U32 && x.0[2] < P_U32 && x.0[3] < P_U32
+fn ext10_is_canonical(x: Ext10) -> bool {
+    x.is_canonical()
 }
 
-fn d1b_proof_is_canonical(p: &D1bRangeExt4Proof) -> bool {
-    ext4_is_canonical(p.root_q)
-        && ext4_is_canonical(p.rem_leaf_eval)
-        && ext4_is_canonical(p.mult_leaf_eval)
+fn d1b_proof_is_canonical(p: &D1bRangeExt10Proof) -> bool {
+    ext10_is_canonical(p.root_q)
+        && ext10_is_canonical(p.rem_leaf_eval)
+        && ext10_is_canonical(p.mult_leaf_eval)
         && p.layers.iter().all(|l| {
-            ext4_is_canonical(l.p_lo)
-                && ext4_is_canonical(l.p_hi)
-                && ext4_is_canonical(l.q_lo)
-                && ext4_is_canonical(l.q_hi)
-                && l.rounds.iter().all(|m| {
-                    ext4_is_canonical(m.p0)
-                        && ext4_is_canonical(m.p1)
-                        && ext4_is_canonical(m.p2)
-                        && ext4_is_canonical(m.p_inf)
-                })
+            ext10_is_canonical(l.p_lo)
+                && ext10_is_canonical(l.p_hi)
+                && ext10_is_canonical(l.q_lo)
+                && ext10_is_canonical(l.q_hi)
+                && l.rounds
+                    .iter()
+                    .all(|m| m.iter().copied().all(ext10_is_canonical))
         })
 }
 
-fn blinded_einsum_is_canonical(p: &BlindedEinSumExt4Proof) -> bool {
-    ext4_is_canonical(p.gmask_sum)
+fn blinded_einsum_is_canonical(p: &BlindedEinSumExt10Proof) -> bool {
+    ext10_is_canonical(p.gmask_sum)
         && p.rounds
             .iter()
-            .all(|r| r.iter().copied().all(ext4_is_canonical))
+            .all(|r| r.iter().copied().all(ext10_is_canonical))
 }
 
-fn cascade_levels_canonical(levels: &[WhirCascadeLevelProofExt4]) -> bool {
+fn cascade_levels_canonical(levels: &[WhirCascadeLevelProofExt10]) -> bool {
     levels.iter().all(|cl| {
-        cl.ood_evals.iter().copied().all(ext4_is_canonical)
+        cl.ood_evals.iter().copied().all(ext10_is_canonical)
             && cl
                 .lockstep_sc
                 .iter()
-                .all(|r| r.iter().copied().all(ext4_is_canonical))
-            && cl.opened_fibers.iter().copied().all(ext4_is_canonical)
+                .all(|r| r.iter().copied().all(ext10_is_canonical))
+            && cl.opened_fibers.iter().copied().all(ext10_is_canonical)
     })
 }
 
@@ -9106,12 +7693,12 @@ fn validate_receipt_canonical_invariants(receipt: &Full24LayerQwen35Receipt) -> 
     if !receipt.range_d1b_proofs.iter().all(d1b_proof_is_canonical)
         || !receipt.lut_d1b_proofs.iter().all(d1b_proof_is_canonical)
     {
-        return Err("non-canonical Ext4 limb in D1b proof".into());
+        return Err("non-canonical Ext10 limb in D1b proof".into());
     }
     if !receipt
         .weight_matmul_proofs
         .iter()
-        .all(|w| blinded_einsum_is_canonical(&w.prf) && ext4_is_canonical(w.weight_at_r))
+        .all(|w| blinded_einsum_is_canonical(&w.prf) && ext10_is_canonical(w.weight_at_r))
         || !receipt
             .pub_ind_proofs
             .iter()
@@ -9119,62 +7706,85 @@ fn validate_receipt_canonical_invariants(receipt: &Full24LayerQwen35Receipt) -> 
         || !receipt
             .sec_sec_proofs
             .iter()
-            .all(|s| blinded_einsum_is_canonical(&s.prf) && ext4_is_canonical(s.left_at_r))
+            .all(|s| blinded_einsum_is_canonical(&s.prf) && ext10_is_canonical(s.left_at_r))
         || !receipt
             .linear_point_evals
             .iter()
             .copied()
-            .all(ext4_is_canonical)
+            .all(ext10_is_canonical)
     {
-        return Err("non-canonical Ext4 limb in sumcheck / linear evals".into());
+        return Err("non-canonical Ext10 limb in sumcheck / linear evals".into());
     }
     let wp = &receipt.weight_whir_proof;
-    if !ext4_is_canonical(wp.u_eval_at_zeta)
-        || !ext4_is_canonical(wp.u_prox_at_zeta)
+    if !ext10_is_canonical(wp.u_eval_at_zeta)
+        || !ext10_is_canonical(wp.u_prox_at_zeta)
         || !wp
             .row_sc_rounds
             .iter()
             .chain(wp.col_sc_rounds.iter())
-            .all(|r| r.iter().copied().all(ext4_is_canonical))
+            .all(|r| r.iter().copied().all(ext10_is_canonical))
         || !cascade_levels_canonical(&wp.cascade_levels)
-        || !wp.final_ood_evals.iter().copied().all(ext4_is_canonical)
-        || !wp.final_poly.iter().copied().all(ext4_is_canonical)
+        || !wp.final_poly.iter().copied().all(ext10_is_canonical)
     {
-        return Err("non-canonical Ext4 limb in PublicWeightOpeningProof24L".into());
+        return Err("non-canonical Ext10 limb in PublicWeightOpeningProof24L".into());
     }
     let op = &receipt.online_whir_proof;
-    if op.final_lockstep_sc != vec![[Ext4::ZERO; 3]] {
+    if op.final_lockstep_sc != vec![[Ext10::ZERO; 3]] {
         return Err(
-            "non-zero reserved final_lockstep_sc in online WhirBatchOpeningProofExt4".into(),
+            "non-zero reserved final_lockstep_sc in online WhirBatchOpeningProofExt10".into(),
         );
     }
     if !op.matrix_parts.iter().all(|mp| {
-        mp.zk
-            && ext4_is_canonical(mp.gmask_sum)
-            && mp.z_gm_masks.iter().copied().all(ext4_is_canonical)
+        ext10_is_canonical(mp.gmask_sum)
+            && mp.z_gm_masks.iter().copied().all(ext10_is_canonical)
             && mp
                 .row_sc_rounds
                 .iter()
-                .all(|r| r.iter().copied().all(ext4_is_canonical))
-            && ext4_is_canonical(mp.m_eval)
-            && ext4_is_canonical(mp.u_eval_at_zeta)
-            && ext4_is_canonical(mp.p_gm_hat_at_zeta)
-            && ext4_is_canonical(mp.u_prox_at_zeta)
-            && mp.s0_col_vals.iter().all(|&x| x < P_U32)
-    }) || !op
-        .shared_coeff_rounds
-        .iter()
-        .all(|r| r.iter().copied().all(ext4_is_canonical))
+                .all(|r| r.iter().copied().all(ext10_is_canonical))
+            && ext10_is_canonical(mp.m_eval)
+            && ext10_is_canonical(mp.u_eval_at_zeta)
+            && ext10_is_canonical(mp.p_gm_hat_at_zeta)
+            && ext10_is_canonical(mp.u_prox_at_zeta)
+    }) || op.s0_joint_col_vals.iter().any(|&x| x >= P_U32)
+        || !op
+            .shared_coeff_rounds
+            .iter()
+            .all(|r| r.iter().copied().all(ext10_is_canonical))
         || !cascade_levels_canonical(&op.cascade_levels)
-        || !op.final_ood_evals.iter().copied().all(ext4_is_canonical)
-        || !op.final_poly.iter().copied().all(ext4_is_canonical)
+        || !op.final_poly.iter().copied().all(ext10_is_canonical)
     {
-        return Err("non-canonical limb in online WhirBatchOpeningProofExt4".into());
+        return Err("non-canonical limb in online WhirBatchOpeningProofExt10".into());
     }
     Ok(())
 }
 
-/// Standalone Fail-Closed Verifier for `Full24LayerQwen35Receipt` (`0` witness access, `< 150 ms` target!).
+/// Compute the deterministic integer-millibit Composed Soundness Summary (`[CDHZ25]` / `[DKT26]`)
+/// for the canonical 24-layer Qwen3.5 receipt parameters.
+pub fn canonical_full_24l_soundness_summary() -> Full24LSoundnessSummary {
+    let range_plans = canonical_range_bucket_plans();
+    let range_dims: Vec<(usize, usize)> = range_plans.iter().map(|p| (p.m_wit, p.m_tab)).collect();
+    let lut_dims_and_cols = [
+        (23usize, 15usize, 2usize),
+        (19, 15, 2),
+        (15, 15, 2),
+        (15, 15, 2),
+        (17, 17, 5),
+    ];
+    let gm_specs = all_gmask_specs_24l();
+    let es_rounds: Vec<usize> = gm_specs.iter().map(|s| s.num_rounds).collect();
+    compute_full_24l_composed_soundness(
+        &range_dims,
+        &lut_dims_and_cols,
+        &es_rounds,
+        21,
+        336,
+        FULL_24L_EXPECTED_INTERACTIVE_ROUNDS,
+    )
+}
+
+/// Standalone Fail-Closed Verifier for `Full24LayerQwen35Receipt` (`0` witness access, `< 150 ms` target!),
+/// enforcing `rbr_bits >= 265_000`, `qrom_work_bits >= 128_000`, `classical_work_bits >= 190_000`,
+/// `k < 512` interactive rounds, and `q_V + k <= 32_768` verifier oracle budget!
 pub fn verify_full_24l_qwen35_receipt(
     expected_model_root: &WeightModelRoot24L,
     expected_prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
@@ -9212,11 +7822,6 @@ pub fn verify_full_24l_qwen35_receipt(
     if receipt.range_d1b_proofs.len() != range_plans.len() {
         return Err("range_d1b_proofs count mismatch".into());
     }
-    let shapes = online_shapes_24l(range_plans.len());
-    let pub_w_shape = PublicWeightWhirShape24L::canonical_24l();
-    let gm_specs = all_gmask_specs_24l();
-    let gm_limb_ids = [M2D_GM_LIMB0, M2D_GM_LIMB1, M2D_GM_LIMB2, M2D_GM_LIMB3];
-
     if receipt.weight_matmul_proofs.len() != 19
         || receipt.pub_ind_proofs.len() != 16
         || receipt.sec_sec_proofs.len() != 29
@@ -9224,7 +7829,21 @@ pub fn verify_full_24l_qwen35_receipt(
         return Err("subproof vector count mismatch".into());
     }
 
-    let mut tr = CShakeTranscript::new(b"QW35-FULL24L-AUDIT-V1");
+    let d1b_cnt = receipt.d1b_eval_count as usize;
+    let init_cnt = receipt.init_eval_count as usize;
+    if d1b_cnt + init_cnt > receipt.linear_point_evals.len() {
+        return Err("linear_point_evals segment overflow".into());
+    }
+    let d1b_slice = &receipt.linear_point_evals[..d1b_cnt];
+    let init_slice = &receipt.linear_point_evals[d1b_cnt..d1b_cnt + init_cnt];
+    let term_slice = &receipt.linear_point_evals[d1b_cnt + init_cnt..];
+
+    let shapes = online_shapes_24l(range_plans.len());
+    let pub_w_shape = PublicWeightWhirShape24L::canonical_24l();
+    let gm_specs = all_gmask_specs_24l();
+    let gm_limb_ids = M2D_GM_LIMBS;
+
+    let mut tr = Ext10Transcript::new(b"QW35-FULL24L-AUDIT-EXT10-V2");
     receipt.model_root.absorb_into(&mut tr);
     for (i, &t) in receipt.prompt_tokens.iter().enumerate() {
         tr.absorb_u32(b"tok_in", (i as u32) ^ (t << 5));
@@ -9232,99 +7851,111 @@ pub fn verify_full_24l_qwen35_receipt(
     }
     tr.absorb_u32(b"tok_out", receipt.emitted_next_token_id);
     tr.absorb_u32(b"max_logit", receipt.claimed_max_logit as u32);
-    for (m_idx, r) in receipt.online_roots.iter().enumerate() {
-        tr.absorb_u32(b"onl_idx", m_idx as u32);
-        tr.absorb_root(b"onl_root", r);
-    }
+    tr.absorb_nonce32(b"onl_nonce", &receipt.online_tree_nonce);
+    tr.absorb_digest50(b"onl_root", &receipt.online_joint_root);
 
-    let mut online_claims: [Vec<JointLinearClaimExt4>; 4] =
+    // Step A & B: Verify lockstep 13-Tree `D1b` LogUp-GKR:
+    let mut d1b_specs: Vec<D1bVerifierSpec<'_>> = Vec::with_capacity(range_plans.len() + 5);
+    let mut d1b_prf_refs: Vec<&D1bRangeExt10Proof> = Vec::with_capacity(range_plans.len() + 5);
+    for (pl, prf) in range_plans.iter().zip(receipt.range_d1b_proofs.iter()) {
+        d1b_specs.push(D1bVerifierSpec::Range {
+            m_wit: pl.m_wit,
+            m_tab: pl.m_tab,
+        });
+        d1b_prf_refs.push(prf);
+    }
+    let lut_specs = [
+        D1bVerifierSpec::TuplePublic {
+            m_wit: 23,
+            m_tab: 15,
+            pub_cols: vec![&luts.silu_x_bb, &luts.silu_y_bb],
+        },
+        D1bVerifierSpec::TuplePublic {
+            m_wit: 19,
+            m_tab: 15,
+            pub_cols: vec![&luts.sig_x_bb, &luts.sig_y_bb],
+        },
+        D1bVerifierSpec::TuplePublic {
+            m_wit: 15,
+            m_tab: 15,
+            pub_cols: vec![&luts.sp_x_bb, &luts.sp_y_bb],
+        },
+        D1bVerifierSpec::TuplePublic {
+            m_wit: 15,
+            m_tab: 15,
+            pub_cols: vec![&luts.expneg_u_bb, &luts.expneg_y_bb],
+        },
+        D1bVerifierSpec::TuplePublic {
+            m_wit: 17,
+            m_tab: 17,
+            pub_cols: vec![
+                &luts.rsqrt_norm_cols[0],
+                &luts.rsqrt_norm_cols[1],
+                &luts.rsqrt_norm_cols[2],
+                &luts.rsqrt_norm_cols[3],
+                &luts.rsqrt_norm_cols[4],
+            ],
+        },
+    ];
+    d1b_specs.extend(lut_specs);
+    for prf in &receipt.lut_d1b_proofs {
+        d1b_prf_refs.push(prf);
+    }
+    let (tup_betas, mut all_z_leaves) =
+        verify_d1b_lockstep_batch_ext10(&d1b_specs, &d1b_prf_refs, &mut tr)?;
+    let lut_z_vec = all_z_leaves.split_off(range_plans.len());
+    let range_z_leaves = all_z_leaves;
+    let [z_silu, z_sig, z_sp, z_en, z_rsq]: [Vec<Ext10>; 5] = lut_z_vec.try_into().ok().unwrap();
+    let [beta_silu, beta_sig, beta_sp, beta_en, beta_rsq]: [Ext10; 5] =
+        tup_betas.try_into().ok().unwrap();
+
+    let mut online_claims: [Vec<JointLinearClaimExt10>; 4] =
         [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut weight_claims: Vec<PublicWeightClaim24L> = Vec::new();
-    let mut ev_cursor = 0usize;
-    let next_raw_ev = |cur: &mut usize| -> Result<Ext4, String> {
-        if *cur >= receipt.linear_point_evals.len() {
-            return Err("linear_point_evals underflow".into());
+    let mut weight_claims: Vec<PublicWeightClaim24L> = Vec::with_capacity(32);
+
+    let mut d1b_cur = 0usize;
+    let next_d1b_ev = |cur: &mut usize| -> Result<Ext10, String> {
+        if *cur >= d1b_slice.len() {
+            return Err("d1b_slice underflow".into());
         }
-        let v = receipt.linear_point_evals[*cur];
+        let v = d1b_slice[*cur];
         *cur += 1;
         Ok(v)
     };
+    let pull_d1b_eval = |mat_id: usize,
+                         st: usize,
+                         pt: Vec<Ext10>,
+                         cur: &mut usize,
+                         onl_cl: &mut [Vec<JointLinearClaimExt10>; 4]|
+     -> Result<Ext10, String> {
+        let v = next_d1b_ev(cur)?;
+        onl_cl[mat_id].push(JointLinearClaimExt10::point_eval(st, pt, v));
+        Ok(v)
+    };
 
-    // Step A: Verify all virtual `D1b` range proofs:
-    let mut range_z_leaves = Vec::with_capacity(range_plans.len());
-    for (b_idx, (pl, prf)) in range_plans
+    for (b_idx, ((pl, prf), z_leaf)) in range_plans
         .iter()
         .zip(receipt.range_d1b_proofs.iter())
+        .zip(range_z_leaves.iter())
         .enumerate()
     {
-        if prf.m_wit != pl.m_wit || prf.m_tab != pl.m_tab {
-            return Err("range D1b dimension mismatch".into());
-        }
-        let z_leaf = verify_d1b_range_ext4(prf, &mut tr)?;
-        online_claims[2].push(JointLinearClaimExt4::point_eval(
+        online_claims[2].push(JointLinearClaimExt10::point_eval(
             M2D_RANGE_MULT_BASE + b_idx,
             z_leaf[..pl.m_tab].to_vec(),
             prf.mult_leaf_eval,
         ));
-        range_z_leaves.push(z_leaf);
-    }
-
-    // Step B: Validate expected `(m_wit, m_tab)` BEFORE verifying the 5 virtual `D1b` non-linear public LUT proofs:
-    let expected_lut_dims = [(23usize, 15usize), (19, 15), (15, 15), (15, 15), (17, 17)];
-    for (prf, &(ew, et)) in receipt.lut_d1b_proofs.iter().zip(expected_lut_dims.iter()) {
-        if prf.m_wit != ew || prf.m_tab != et {
-            return Err("LUT D1b (m_wit, m_tab) dimension mismatch".into());
-        }
-    }
-    let (beta_silu, z_silu) = verify_d1b_tuple_public_table_ext4(
-        &[&luts.silu_x_bb, &luts.silu_y_bb],
-        &receipt.lut_d1b_proofs[0],
-        &mut tr,
-    )?;
-    let (beta_sig, z_sig) = verify_d1b_tuple_public_table_ext4(
-        &[&luts.sig_x_bb, &luts.sig_y_bb],
-        &receipt.lut_d1b_proofs[1],
-        &mut tr,
-    )?;
-    let (beta_sp, z_sp) = verify_d1b_tuple_public_table_ext4(
-        &[&luts.sp_x_bb, &luts.sp_y_bb],
-        &receipt.lut_d1b_proofs[2],
-        &mut tr,
-    )?;
-    let (beta_en, z_en) = verify_d1b_tuple_public_table_ext4(
-        &[&luts.expneg_u_bb, &luts.expneg_y_bb],
-        &receipt.lut_d1b_proofs[3],
-        &mut tr,
-    )?;
-    let (beta_rsq, z_rsq) = verify_d1b_tuple_public_table_ext4(
-        &[
-            &luts.rsqrt_norm_cols[0],
-            &luts.rsqrt_norm_cols[1],
-            &luts.rsqrt_norm_cols[2],
-            &luts.rsqrt_norm_cols[3],
-            &luts.rsqrt_norm_cols[4],
-        ],
-        &receipt.lut_d1b_proofs[4],
-        &mut tr,
-    )?;
-
-    // Discharge virtual range `rem_leaf_eval`s:
-    for ((pl, prf), z_leaf) in range_plans
-        .iter()
-        .zip(receipt.range_d1b_proofs.iter())
-        .zip(range_z_leaves.iter())
-    {
-        let mut by_mat: [Vec<LinearTermExt4>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        let mut const_sum = Ext4::ZERO;
+        let mut by_mat: [Vec<LinearTermExt10>; 4] =
+            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut const_sum = Ext10::ZERO;
         for sl in &pl.slices {
             let prefix = sl.base_cell >> sl.m_vars;
-            let mut pref_ev = Ext4::ONE;
+            let mut pref_ev = Ext10::ONE;
             for (b, &zb) in z_leaf[sl.m_vars..pl.m_wit].iter().enumerate() {
                 let bit = (prefix >> b) & 1;
-                pref_ev = pref_ev.mul(if bit == 1 { zb } else { Ext4::ONE.sub(zb) });
+                pref_ev = pref_ev.mul(if bit == 1 { zb } else { Ext10::ONE.sub(zb) });
             }
             const_sum = const_sum.add(pref_ev.scale_bb(sl.add_const_bb));
-            by_mat[sl.mat_id].push(LinearTermExt4::PointEval {
+            by_mat[sl.mat_id].push(LinearTermExt10::PointEval {
                 subtable: sl.subtable,
                 point: z_leaf[..sl.m_vars].to_vec(),
                 weight: pref_ev,
@@ -9333,10 +7964,9 @@ pub fn verify_full_24l_qwen35_receipt(
         let mut total_ev = const_sum;
         for m_id in 0..4 {
             if !by_mat[m_id].is_empty() {
-                let mv = next_raw_ev(&mut ev_cursor)?;
-                tr.absorb_ext4(b"rng_mev", mv);
+                let mv = next_d1b_ev(&mut d1b_cur)?;
                 total_ev = total_ev.add(mv);
-                online_claims[m_id].push(JointLinearClaimExt4 {
+                online_claims[m_id].push(JointLinearClaimExt10 {
                     terms: std::mem::take(&mut by_mat[m_id]),
                     rhs: mv,
                 });
@@ -9347,213 +7977,179 @@ pub fn verify_full_24l_qwen35_receipt(
         }
     }
 
-    let pull_eval = |mat_id: usize,
-                     st: usize,
-                     pt: Vec<Ext4>,
-                     cur: &mut usize,
-                     tr_ref: &mut CShakeTranscript,
-                     onl_cl: &mut [Vec<JointLinearClaimExt4>; 4]|
-     -> Result<Ext4, String> {
-        let v = next_raw_ev(cur)?;
-        tr_ref.absorb_ext4(b"lin_ev", v);
-        onl_cl[mat_id].push(JointLinearClaimExt4::point_eval(st, pt, v));
-        Ok(v)
-    };
-
-    // Discharge virtual LUT leaf evaluations:
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_SILU,
         z_silu[..15].to_vec(),
         receipt.lut_d1b_proofs[0].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_SIG,
         z_sig[..15].to_vec(),
         receipt.lut_d1b_proofs[1].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_SP,
         z_sp[..15].to_vec(),
         receipt.lut_d1b_proofs[2].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_EXPNEG,
         z_en[..15].to_vec(),
         receipt.lut_d1b_proofs[3].mult_leaf_eval,
     ));
-    online_claims[2].push(JointLinearClaimExt4::point_eval(
+    online_claims[2].push(JointLinearClaimExt10::point_eval(
         M2D_MULT_RSQRT,
         z_rsq[..17].to_vec(),
         receipt.lut_d1b_proofs[4].mult_leaf_eval,
     ));
 
-    // SiLU virtual leaf (`0..2^22`: `CONV`, `2^22..2^22+2^21`: `MLP_GATE`, `2^22+2^21..+2^20`: `Z_PROJ`, rest `(0, 0)`):
     {
-        let c_x = pull_eval(
+        let c_x = pull_d1b_eval(
             0,
             M0_CONV_PRE,
             z_silu[..22].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let c_y = pull_eval(
+        let c_y = pull_d1b_eval(
             0,
             M0_CONV_SILU,
             z_silu[..22].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let m_x = pull_eval(
+        let m_x = pull_d1b_eval(
             2,
             M2_MLP_GATE,
             z_silu[..21].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let m_y = pull_eval(
+        let m_y = pull_d1b_eval(
             2,
             M2_GATE_SILU,
             z_silu[..21].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let z_x = pull_eval(
+        let z_x = pull_d1b_eval(
             0,
             M0_Z_PROJ,
             z_silu[..20].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let z_y = pull_eval(
+        let z_y = pull_d1b_eval(
             0,
             M0_Z_SILU,
             z_silu[..20].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let p0 = Ext4::ONE.sub(z_silu[22]);
-        let p1 = z_silu[22].mul(Ext4::ONE.sub(z_silu[21]));
-        let p2 = z_silu[22].mul(z_silu[21]).mul(Ext4::ONE.sub(z_silu[20]));
+        let p0 = Ext10::ONE.sub(z_silu[22]);
+        let p1 = z_silu[22].mul(Ext10::ONE.sub(z_silu[21]));
+        let p2 = z_silu[22].mul(z_silu[21]).mul(Ext10::ONE.sub(z_silu[20]));
         let wx = p0.mul(c_x).add(p1.mul(m_x)).add(p2.mul(z_x));
         let wy = p0.mul(c_y).add(p1.mul(m_y)).add(p2.mul(z_y));
         if wx.add(beta_silu.mul(wy)) != receipt.lut_d1b_proofs[0].rem_leaf_eval {
             return Err("SiLU virtual LUT leaf weld failed".into());
         }
     }
-    // Sigmoid virtual leaf (`0..2^18`: `M1_GATE`, `2^18..2^18+2^13`: `M0_B_PROJ`, rest `(0, 512)`):
     {
-        let g_x = pull_eval(
+        let g_x = pull_d1b_eval(
             1,
             M1_GATE,
             z_sig[..18].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let g_y = pull_eval(
+        let g_y = pull_d1b_eval(
             1,
             M1_SIG_GATE,
             z_sig[..18].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let b_x = pull_eval(
+        let b_x = pull_d1b_eval(
             0,
             M0_B_PROJ,
             z_sig[..13].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let b_y = pull_eval(
+        let b_y = pull_d1b_eval(
             0,
             M0_BETA_Q10,
             z_sig[..13].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let p0 = Ext4::ONE.sub(z_sig[18]);
+        let p0 = Ext10::ONE.sub(z_sig[18]);
         let mut p1 = z_sig[18];
         for &zb in &z_sig[13..18] {
-            p1 = p1.mul(Ext4::ONE.sub(zb));
+            p1 = p1.mul(Ext10::ONE.sub(zb));
         }
-        let pad_ind = Ext4::ONE.sub(eval_lt_const_mle(&z_sig, (1 << 18) + (1 << 13)));
+        let pad_ind = Ext10::ONE.sub(eval_lt_const_mle(&z_sig, (1 << 18) + (1 << 13)));
         let wx = p0.mul(g_x).add(p1.mul(b_x));
         let wy = p0.mul(g_y).add(p1.mul(b_y)).add(pad_ind.scale_bb(512));
         if wx.add(beta_sig.mul(wy)) != receipt.lut_d1b_proofs[1].rem_leaf_eval {
             return Err("Sigmoid virtual LUT leaf weld failed".into());
         }
     }
-    // Softplus virtual leaf (`0..2^13`: `M0_SP_IN`, rest `(0, sp_y_bb[16384])`):
     {
-        let s_x = pull_eval(
+        let s_x = pull_d1b_eval(
             0,
             M0_SP_IN,
             z_sp[..13].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let s_y = pull_eval(
+        let s_y = pull_d1b_eval(
             0,
             M0_SP_Q8,
             z_sp[..13].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let p0 = Ext4::ONE.sub(z_sp[13]).mul(Ext4::ONE.sub(z_sp[14]));
-        let pad_ind = Ext4::ONE.sub(p0);
+        let p0 = Ext10::ONE.sub(z_sp[13]).mul(Ext10::ONE.sub(z_sp[14]));
+        let pad_ind = Ext10::ONE.sub(p0);
         let wx = p0.mul(s_x);
         let wy = p0.mul(s_y).add(pad_ind.scale_bb(luts.sp_y_bb[16_384]));
         if wx.add(beta_sp.mul(wy)) != receipt.lut_d1b_proofs[2].rem_leaf_eval {
             return Err("Softplus virtual LUT leaf weld failed".into());
         }
     }
-    // ExpNeg virtual leaf (`0..2^14`: `M1_U_SM`, `2^14..2^14+2^13`: `M0_G_EXP`, rest `(0, 4096)`):
     {
-        let u_x = pull_eval(
+        let u_x = pull_d1b_eval(
             1,
             M1_U_SM,
             z_en[..14].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let u_y = pull_eval(
+        let u_y = pull_d1b_eval(
             1,
             M1_E_SM_RAW,
             z_en[..14].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let g_x = pull_eval(
+        let g_x = pull_d1b_eval(
             0,
             M0_G_EXP,
             z_en[..13].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let g_y = pull_eval(
+        let g_y = pull_d1b_eval(
             0,
             M0_ALPHA_Q12,
             z_en[..13].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut d1b_cur,
             &mut online_claims,
         )?;
-        let p0 = Ext4::ONE.sub(z_en[14]);
-        let p1 = z_en[14].mul(Ext4::ONE.sub(z_en[13]));
+        let p0 = Ext10::ONE.sub(z_en[14]);
+        let p1 = z_en[14].mul(Ext10::ONE.sub(z_en[13]));
         let pad_ind = z_en[14].mul(z_en[13]);
         let wx = p0.mul(u_x).add(p1.mul(g_x));
         let wy = p0.mul(u_y).add(p1.mul(g_y)).add(pad_ind.scale_bb(4096));
@@ -9561,7 +8157,6 @@ pub fn verify_full_24l_qwen35_receipt(
             return Err("ExpNeg virtual LUT leaf weld failed".into());
         }
     }
-    // RsqrtNorm virtual leaf (`m_wit = 17` on `mat 3`):
     {
         let rsq_srcs = [
             (1usize, 0usize, 1usize << 14),
@@ -9570,7 +8165,7 @@ pub fn verify_full_24l_qwen35_receipt(
         ];
         let col_offs = [RGRP_POW4, RGRP_POW2, RGRP_HPOW2, RGRP_UMS, RGRP_RMLUT];
         let mut terms = Vec::with_capacity(15);
-        let mut bp = Ext4::ONE;
+        let mut bp = Ext10::ONE;
         for &co in &col_offs {
             for &(grp, dst_off, len) in &rsq_srcs {
                 let mv = len.trailing_zeros() as usize;
@@ -9578,9 +8173,9 @@ pub fn verify_full_24l_qwen35_receipt(
                 let mut pref = bp;
                 for (b, &zb) in z_rsq[mv..17].iter().enumerate() {
                     let bit = (prefix >> b) & 1;
-                    pref = pref.mul(if bit == 1 { zb } else { Ext4::ONE.sub(zb) });
+                    pref = pref.mul(if bit == 1 { zb } else { Ext10::ONE.sub(zb) });
                 }
-                terms.push(LinearTermExt4::PointEval {
+                terms.push(LinearTermExt10::PointEval {
                     subtable: grp * RGRP_STRIDE + co,
                     point: z_rsq[..mv].to_vec(),
                     weight: pref,
@@ -9589,16 +8184,90 @@ pub fn verify_full_24l_qwen35_receipt(
             bp = bp.mul(beta_rsq);
         }
         let used = (1usize << 14) + (1usize << 11) + (1usize << 10);
-        let pad_ind = Ext4::ONE.sub(eval_lt_const_mle(&z_rsq, used));
-        online_claims[3].push(JointLinearClaimExt4 {
+        let pad_ind = Ext10::ONE.sub(eval_lt_const_mle(&z_rsq, used));
+        online_claims[3].push(JointLinearClaimExt10 {
             terms,
             rhs: receipt.lut_d1b_proofs[4]
                 .rem_leaf_eval
                 .sub(beta_rsq.mul(pad_ind)),
         });
     }
+    if d1b_cur != d1b_slice.len() {
+        return Err("unused d1b_slice entries".into());
+    }
+    tr.absorb_ext10_slice(b"d1b_weld_evs", d1b_slice);
 
-    // Step C: Verify all `19` `weight_matmul_proofs` against `WeightModelRoot24L`:
+    // Clone `z_tr` at post-`D1b` state & replay lockstep 64-job `BlindedEinSumExt10` transcript!
+    let mut z_tr = tr.clone();
+    let base_z_oracle = z_tr.oracle_calls();
+    tr.record_parallel_squeeze_turn(0);
+
+    let mut all_64_prfs: Vec<&BlindedEinSumExt10Proof> = Vec::with_capacity(64);
+    for wp in &receipt.weight_matmul_proofs {
+        all_64_prfs.push(&wp.prf);
+    }
+    for ip in &receipt.pub_ind_proofs {
+        all_64_prfs.push(ip);
+    }
+    for sp in &receipt.sec_sec_proofs {
+        all_64_prfs.push(&sp.prf);
+    }
+    let pre_einsum = replay_lockstep_einsum_transcript_ext10(init_slice, &all_64_prfs, &mut tr);
+    let mut ein_cur = 0usize;
+
+    let mut init_cur = 0usize;
+    let mut term_cur = 0usize;
+    let next_init_raw = |cur: &mut usize| -> Result<Ext10, String> {
+        if *cur >= init_slice.len() {
+            return Err("init_slice underflow".into());
+        }
+        let v = init_slice[*cur];
+        *cur += 1;
+        Ok(v)
+    };
+    let next_term_raw = |cur: &mut usize| -> Result<Ext10, String> {
+        if *cur >= term_slice.len() {
+            return Err("term_slice underflow".into());
+        }
+        let v = term_slice[*cur];
+        *cur += 1;
+        Ok(v)
+    };
+    let pull_init_eval = |mat_id: usize,
+                          st: usize,
+                          pt: Vec<Ext10>,
+                          cur: &mut usize,
+                          onl_cl: &mut [Vec<JointLinearClaimExt10>; 4]|
+     -> Result<Ext10, String> {
+        let v = next_init_raw(cur)?;
+        onl_cl[mat_id].push(JointLinearClaimExt10::point_eval(st, pt, v));
+        Ok(v)
+    };
+    let pull_term_eval = |mat_id: usize,
+                          st: usize,
+                          pt: Vec<Ext10>,
+                          cur: &mut usize,
+                          onl_cl: &mut [Vec<JointLinearClaimExt10>; 4]|
+     -> Result<Ext10, String> {
+        let v = next_term_raw(cur)?;
+        onl_cl[mat_id].push(JointLinearClaimExt10::point_eval(st, pt, v));
+        Ok(v)
+    };
+
+    let check_ein = |claim: Ext10,
+                     mu_s: usize,
+                     kappa: usize,
+                     z_s: &[Ext10],
+                     prf: &BlindedEinSumExt10Proof,
+                     ec: &mut usize|
+     -> Result<(Ext10, Vec<Ext10>, Ext10), String> {
+        let (rho, ref ch) = pre_einsum[*ec];
+        *ec += 1;
+        let term = verify_precomputed_einsum_ext10(claim, mu_s, kappa, z_s, prf, rho, ch)?;
+        Ok((rho, ch.clone(), term))
+    };
+
+    // Step C: Verify all `19` `weight_matmul_proofs`:
     let gdn_ln1_slots: Vec<usize> = GDN_LAYER_INDICES.to_vec();
     let gqa_ln1_slots: Vec<usize> = GQA_LAYER_INDICES.to_vec();
     let mlp_ln2_slots: Vec<usize> = (0..NUM_LAYERS).map(|l| 32 + l).collect();
@@ -9850,66 +8519,49 @@ pub fn verify_full_24l_qwen35_receipt(
     ) in mm_jobs.iter().enumerate()
     {
         let wp = &receipt.weight_matmul_proofs[wm_idx];
-        let z_j = tr.squeeze_ext4_vec(b"mm_zj", log_j, true);
-        let z_t = tr.squeeze_ext4_vec(b"mm_zt", LOG_SEQ, true);
-        let z_l = tr.squeeze_ext4_vec(b"mm_zl", log_l, true);
+        let z_j = z_tr.squeeze_ext10_vec(b"mm_zj", log_j, true);
+        let z_t = z_tr.squeeze_ext10_vec(b"mm_zt", LOG_SEQ, true);
+        let z_l = z_tr.squeeze_ext10_vec(b"mm_zl", log_l, true);
         let y_pt = concat_pts(&[&z_j, &z_t, &z_l]);
-        let y_ev = pull_eval(
-            y_mat,
-            y_st,
-            y_pt.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let r_ev = pull_eval(
-            y_mat,
-            rem_st,
-            y_pt,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let y_ev = pull_init_eval(y_mat, y_st, y_pt.clone(), &mut init_cur, &mut online_claims)?;
+        let r_ev = pull_init_eval(y_mat, rem_st, y_pt, &mut init_cur, &mut online_claims)?;
         let act = eval_lt_const_mle(&z_j, j_bound).mul(eval_lt_const_mle(&z_l, l_bound));
         let claim = y_ev
             .scale_bb(out_div)
             .add(r_ev)
             .sub(act.scale_bb(out_div / 2));
 
-        let (rho, ch, term) =
-            verify_gmask_einsum_ext4(claim, log_l, log_d, &z_l, &wp.prf, &mut tr)?;
-        tr.absorb_ext4(b"mm_wr", wp.weight_at_r);
+        let (rho, ch, term) = check_ein(claim, log_l, log_d, &z_l, &wp.prf, &mut ein_cur)?;
         let (r_l, r_d) = (&ch[..log_l], &ch[log_l..]);
         weight_claims.push(PublicWeightClaim24L::point_eval(
             wst,
             concat_pts(&[r_d, &z_j, r_l]),
             wp.weight_at_r,
         ));
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, spec, &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             wp.prf.gmask_sum,
         ));
-        let scale_x = eq_mle_ext4(&z_l, r_l).mul(wp.weight_at_r);
+        let scale_x = eq_mle_ext10(&z_l, r_l).mul(wp.weight_at_r);
 
         if let Some(slot_map) = x_lmap {
-            let x_val = next_raw_ev(&mut ev_cursor)?;
-            tr.absorb_ext4(b"mm_xmap", x_val);
-            let eq_rl = build_eq_table_lsb_ext4(r_l);
+            let x_val = next_term_raw(&mut term_cur)?;
+            let eq_rl = build_eq_table_lsb_ext10(r_l);
             let mut x_terms = Vec::with_capacity(slot_map.len());
             for (li, &slot) in slot_map.iter().enumerate() {
-                x_terms.push(LinearTermExt4::PointEval {
+                x_terms.push(LinearTermExt10::PointEval {
                     subtable: RGRP_YOUT,
-                    point: concat_pts(&[r_d, &z_t, &bits_to_ext4(slot, 6)]),
+                    point: concat_pts(&[r_d, &z_t, &bits_to_ext10(slot, 6)]),
                     weight: eq_rl[li],
                 });
             }
-            online_claims[3].push(JointLinearClaimExt4 {
+            online_claims[3].push(JointLinearClaimExt10 {
                 terms: x_terms,
                 rhs: x_val,
             });
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &w_at,
@@ -9917,8 +8569,8 @@ pub fn verify_full_24l_qwen35_receipt(
                 term.sub(scale_x.mul(x_val)),
             ));
         } else if x_mat == 2 {
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                vec![LinearTermExt4::PointEval {
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                vec![LinearTermExt10::PointEval {
                     subtable: x_st,
                     point: concat_pts(&[r_d, &z_t, r_l]),
                     weight: scale_x,
@@ -9929,15 +8581,14 @@ pub fn verify_full_24l_qwen35_receipt(
                 term,
             ));
         } else {
-            let xv = pull_eval(
+            let xv = pull_term_eval(
                 x_mat,
                 x_st,
                 concat_pts(&[r_d, &z_t, r_l]),
-                &mut ev_cursor,
-                &mut tr,
+                &mut term_cur,
                 &mut online_claims,
             )?;
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &w_at,
@@ -9947,170 +8598,135 @@ pub fn verify_full_24l_qwen35_receipt(
         }
     }
 
-    // `wm_gdn_conv` (`weight_matmul_proofs[13]`):
+    // `wm_gdn_conv`:
     {
         let wp = &receipt.weight_matmul_proofs[13];
-        let z_c = tr.squeeze_ext4_vec(b"conv_zc", 13, true);
-        let z_t = tr.squeeze_ext4_vec(b"conv_zt", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"conv_zg", 5, true);
+        let z_c = z_tr.squeeze_ext10_vec(b"conv_zc", 13, true);
+        let z_t = z_tr.squeeze_ext10_vec(b"conv_zt", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"conv_zg", 5, true);
         let pt_ctg = concat_pts(&[&z_c, &z_t, &z_g]);
-        let cp_ev = pull_eval(
+        let cp_ev = pull_init_eval(
             0,
             M0_CONV_PRE,
             pt_ctg.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let rc_ev = pull_eval(
-            0,
-            M0_REM_CONV,
-            pt_ctg,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let rc_ev = pull_init_eval(0, M0_REM_CONV, pt_ctg, &mut init_cur, &mut online_claims)?;
         let act = eval_lt_const_mle(&z_c, GDN_QKV_DIM).mul(eval_lt_const_mle(&z_g, NUM_GDN_LAYERS));
         let claim = cp_ev.scale_bb(512).add(rc_ev).sub(act.scale_bb(256));
         let z_cg = concat_pts(&[&z_c, &z_g]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 18, 2, &z_cg, &wp.prf, &mut tr)?;
-        tr.absorb_ext4(b"conv_wr", wp.weight_at_r);
+        let (rho, ch, term) = check_ein(claim, 18, 2, &z_cg, &wp.prf, &mut ein_cur)?;
         let (r_c, r_g, r_kw) = (&ch[..13], &ch[13..18], &ch[18..20]);
         weight_claims.push(PublicWeightClaim24L::point_eval(
             WST_GDN_CONV,
             concat_pts(&[r_kw, r_c, r_g]),
             wp.weight_at_r,
         ));
-        let l_at_r = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"conv_lr", l_at_r);
-        let eq_t = build_eq_table_lsb_ext4(&z_t);
-        let eq_kw = build_eq_table_lsb_ext4(r_kw);
+        let l_at_r = next_term_raw(&mut term_cur)?;
+        let eq_t = build_eq_table_lsb_ext10(&z_t);
+        let eq_kw = build_eq_table_lsb_ext10(r_kw);
         let mut s_terms = Vec::with_capacity(16);
         for s in 0..16 {
-            let mut wt = Ext4::ZERO;
+            let mut wt = Ext10::ZERO;
             for kw in 0..4 {
                 if s + 3 >= kw && s + 3 - kw < 16 {
                     wt = wt.add(eq_kw[kw].mul(eq_t[s + 3 - kw]));
                 }
             }
-            s_terms.push(LinearTermExt4::PointEval {
+            s_terms.push(LinearTermExt10::PointEval {
                 subtable: M0_QKV,
-                point: concat_pts(&[r_c, &bits_to_ext4(s, 4), r_g]),
+                point: concat_pts(&[r_c, &bits_to_ext10(s, 4), r_g]),
                 weight: wt,
             });
         }
-        online_claims[0].push(JointLinearClaimExt4 {
+        online_claims[0].push(JointLinearClaimExt10 {
             terms: s_terms,
             rhs: l_at_r,
         });
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "wm_gdn_conv", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "wm_gdn_conv", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             wp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
             term.sub(
-                eq_mle_ext4(&z_cg, &ch[..18])
+                eq_mle_ext10(&z_cg, &ch[..18])
                     .mul(l_at_r)
                     .mul(wp.weight_at_r),
             ),
         ));
     }
 
-    // `wm_gdn_sp_alog` (`weight_matmul_proofs[14]`):
+    // `wm_gdn_sp_alog`:
     {
         let wp = &receipt.weight_matmul_proofs[14];
-        let z_h = tr.squeeze_ext4_vec(b"spa_zh", 4, true);
-        let z_t = tr.squeeze_ext4_vec(b"spa_zt", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"spa_zg", 5, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"spa_zh", 4, true);
+        let z_t = z_tr.squeeze_ext10_vec(b"spa_zt", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"spa_zg", 5, true);
         let pt13 = concat_pts(&[&z_h, &z_t, &z_g]);
-        let ge_ev = pull_eval(
-            0,
-            M0_G_EXP,
-            pt13.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rg_ev = pull_eval(
-            0,
-            M0_REM_GEXP,
-            pt13,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let ge_ev = pull_init_eval(0, M0_G_EXP, pt13.clone(), &mut init_cur, &mut online_claims)?;
+        let rg_ev = pull_init_eval(0, M0_REM_GEXP, pt13, &mut init_cur, &mut online_claims)?;
         let claim = ge_ev
             .scale_bb(512)
             .add(rg_ev)
             .sub(eval_lt_const_mle(&z_g, NUM_GDN_LAYERS).scale_bb(256));
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 9, 0, &z_hg, &wp.prf, &mut tr)?;
-        tr.absorb_ext4(b"spa_wr", wp.weight_at_r);
+        let (rho, ch, term) = check_ein(claim, 9, 0, &z_hg, &wp.prf, &mut ein_cur)?;
         weight_claims.push(PublicWeightClaim24L::point_eval(
             WST_GDN_ALOG,
             ch.clone(),
             wp.weight_at_r,
         ));
-        let sp_ev = pull_eval(
+        let sp_ev = pull_term_eval(
             0,
             M0_SP_Q8,
             concat_pts(&[&ch[..4], &z_t, &ch[4..9]]),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "wm_gdn_sp_alog", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "wm_gdn_sp_alog", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             wp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch).mul(sp_ev).mul(wp.weight_at_r)),
+            term.sub(eq_mle_ext10(&z_hg, &ch).mul(sp_ev).mul(wp.weight_at_r)),
         ));
     }
 
-    // `wm_lm_head` + `DIFF_ARGMAX` unique greedy argmax check (`weight_matmul_proofs[15]`):
+    // `wm_lm_head` + `DIFF_ARGMAX` unique greedy argmax check:
     {
         let wp = &receipt.weight_matmul_proofs[15];
-        let z_v = tr.squeeze_ext4_vec(b"lmh_zv", 18, true);
-        let log_ev = pull_eval(
-            2,
-            M2_LOGITS,
-            z_v.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rlog_ev = pull_eval(
+        let z_v = z_tr.squeeze_ext10_vec(b"lmh_zv", 18, true);
+        let log_ev = pull_init_eval(2, M2_LOGITS, z_v.clone(), &mut init_cur, &mut online_claims)?;
+        let rlog_ev = pull_init_eval(
             2,
             M2_REM_LOGITS,
             z_v.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let darg_ev = pull_eval(
+        let darg_ev = pull_init_eval(
             2,
             M2_DIFF_ARGMAX,
             z_v.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let vstar_bits = bits_to_ext4(receipt.emitted_next_token_id as usize, 18);
-        let max_bb = Ext4::from_bb(bb_from_i64(receipt.claimed_max_logit as i64));
-        online_claims[2].push(JointLinearClaimExt4::point_eval(
+        let vstar_bits = bits_to_ext10(receipt.emitted_next_token_id as usize, 18);
+        let max_bb = Ext10::from_bb(bb_from_i64(receipt.claimed_max_logit as i64));
+        online_claims[2].push(JointLinearClaimExt10::point_eval(
             M2_LOGITS, vstar_bits, max_bb,
         ));
 
@@ -10121,69 +8737,61 @@ pub fn verify_full_24l_qwen35_receipt(
             return Err("lm_head greedy argmax dominance equation failed".into());
         }
 
-        // Factor `1/2` from `eq([half], ch[0]) = 1/2`!
         let unscaled_claim = log_ev.scale_bb(512).add(rlog_ev).sub(act_voc.scale_bb(256));
         let claim = unscaled_claim.scale_bb(INV2_BB);
-        let z_half = [Ext4::from_bb(INV2_BB)];
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 1, 9, &z_half, &wp.prf, &mut tr)?;
-        tr.absorb_ext4(b"lmh_wr", wp.weight_at_r);
+        let z_half = [Ext10::from_bb(INV2_BB)];
+        let (rho, ch, term) = check_ein(claim, 1, 9, &z_half, &wp.prf, &mut ein_cur)?;
         weight_claims.push(PublicWeightClaim24L::point_eval(
             WST_EMBED,
             concat_pts(&[&ch, &z_v]),
             wp.weight_at_r,
         ));
-        let t15_s24 = concat_pts(&[&ch, &bits_to_ext4(15, 4), &bits_to_ext4(24, 6)]);
-        let x_ev = pull_eval(
-            3,
-            RGRP_YOUT,
-            t15_s24,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "wm_lm_head", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let t15_s24 = concat_pts(&[&ch, &bits_to_ext10(15, 4), &bits_to_ext10(24, 6)]);
+        let x_ev = pull_term_eval(3, RGRP_YOUT, t15_s24, &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "wm_lm_head", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             wp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z_half, &ch[..1]).mul(x_ev).mul(wp.weight_at_r)),
+            term.sub(
+                eq_mle_ext10(&z_half, &ch[..1])
+                    .mul(x_ev)
+                    .mul(wp.weight_at_r),
+            ),
         ));
     }
 
-    // `wm_rms{0,1,2}_gain` (`weight_matmul_proofs[16..19]`):
+    // `wm_rms{0,1,2}_gain`:
     for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
         let wp = &receipt.weight_matmul_proofs[16 + g_idx];
         let spec = ["wm_rms0_gain", "wm_rms1_gain", "wm_rms2_gain"][g_idx];
         let mf = cfg.log_d + cfg.m_row;
         let b = cfg.grp * RGRP_STRIDE;
-        let z_full = tr.squeeze_ext4_vec(b"rmsg_zf", mf, true);
-        let y_ev = pull_eval(
+        let z_full = z_tr.squeeze_ext10_vec(b"rmsg_zf", mf, true);
+        let y_ev = pull_init_eval(
             3,
             b + RGRP_YOUT,
             z_full.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let ry_ev = pull_eval(
+        let ry_ev = pull_init_eval(
             3,
             b + RGRP_RY,
             z_full.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let act = eval_rms_group_act_mle(g_idx, &z_full[cfg.log_d..]);
         let gdiv = cfg.gain_div as u32;
         let claim = y_ev.scale_bb(gdiv).add(ry_ev).sub(act.scale_bb(gdiv / 2));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, mf, 0, &z_full, &wp.prf, &mut tr)?;
-        tr.absorb_ext4(b"rmsg_wr", wp.weight_at_r);
+        let (rho, ch, term) = check_ein(claim, mf, 0, &z_full, &wp.prf, &mut ein_cur)?;
         let w_pt = match g_idx {
             0 => concat_pts(&[&ch[..10], &ch[14..20]]),
             1 => concat_pts(&[&ch[..7], &ch[15..21]]),
@@ -10194,59 +8802,58 @@ pub fn verify_full_24l_qwen35_receipt(
             w_pt,
             wp.weight_at_r,
         ));
-        let u_ev = pull_eval(
+        let u_ev = pull_term_eval(
             3,
             b + RGRP_UQ9,
             ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, spec, &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             wp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z_full, &ch).mul(u_ev).mul(wp.weight_at_r)),
+            term.sub(eq_mle_ext10(&z_full, &ch).mul(u_ev).mul(wp.weight_at_r)),
         ));
     }
 
     // Step D: Verify all `16` `pub_ind_proofs`:
     let mut pi_idx = 0usize;
     let mut verify_wit_pub = |spec: &str,
-                              claim: Ext4,
+                              claim: Ext10,
                               wit_mat: usize,
                               wit_st: usize,
                               wit_pt_map: Option<WitPtMapFn>,
-                              eval_pub_fn: &dyn Fn(&[Ext4]) -> Ext4,
-                              z_s: Vec<Ext4>,
-                              cur: &mut usize,
-                              tr_ref: &mut CShakeTranscript,
-                              onl_cl: &mut [Vec<JointLinearClaimExt4>; 4]|
-     -> Result<(Vec<Ext4>, Ext4), String> {
+                              eval_pub_fn: &dyn Fn(&[Ext10]) -> Ext10,
+                              z_s: Vec<Ext10>,
+                              t_cur: &mut usize,
+                              ec: &mut usize,
+                              onl_cl: &mut [Vec<JointLinearClaimExt10>; 4]|
+     -> Result<(Vec<Ext10>, Ext10), String> {
         let prf = &receipt.pub_ind_proofs[pi_idx];
         pi_idx += 1;
         let m = z_s.len();
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, m, 0, &z_s, prf, tr_ref)?;
+        let (rho, ch, term) = check_ein(claim, m, 0, &z_s, prf, ec)?;
         let p_at_r = eval_pub_fn(&ch);
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        onl_cl[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, spec, &ch);
+        onl_cl[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             prf.gmask_sum,
         ));
-        let scale = eq_mle_ext4(&z_s, &ch).mul(p_at_r);
+        let scale = eq_mle_ext10(&z_s, &ch).mul(p_at_r);
         let mapped_pt = wit_pt_map.map_or_else(|| ch.clone(), |f| f(&ch));
-        let mut custom_w = Ext4::ZERO;
+        let mut custom_w = Ext10::ZERO;
         if wit_mat == 2 && wit_st < 999 {
-            onl_cl[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-                vec![LinearTermExt4::PointEval {
+            onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+                vec![LinearTermExt10::PointEval {
                     subtable: wit_st,
                     point: mapped_pt,
                     weight: scale,
@@ -10257,8 +8864,8 @@ pub fn verify_full_24l_qwen35_receipt(
                 term,
             ));
         } else if wit_st < 999 {
-            let wev = pull_eval(wit_mat, wit_st, mapped_pt, cur, tr_ref, onl_cl)?;
-            onl_cl[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            let wev = pull_term_eval(wit_mat, wit_st, mapped_pt, t_cur, onl_cl)?;
+            onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &w_at,
@@ -10266,9 +8873,8 @@ pub fn verify_full_24l_qwen35_receipt(
                 term.sub(scale.mul(wev)),
             ));
         } else {
-            custom_w = next_raw_ev(cur)?;
-            tr_ref.absorb_ext4(b"pi_wr", custom_w);
-            onl_cl[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            custom_w = next_term_raw(t_cur)?;
+            onl_cl[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &w_at,
@@ -10279,8 +8885,8 @@ pub fn verify_full_24l_qwen35_receipt(
         Ok((ch, custom_w))
     };
 
-    let eval_bad_ge = |ch: &[Ext4]| -> Ext4 {
-        Ext4::ONE.sub(
+    let eval_bad_ge = |ch: &[Ext10]| -> Ext10 {
+        Ext10::ONE.sub(
             eval_lt_const_mle(&ch[12..17], NUM_GDN_LAYERS).mul(eval_cmp_ij_mle(
                 &ch[4..8],
                 &ch[8..12],
@@ -10288,8 +8894,8 @@ pub fn verify_full_24l_qwen35_receipt(
             )),
         )
     };
-    let eval_bad_gt = |ch: &[Ext4]| -> Ext4 {
-        Ext4::ONE.sub(
+    let eval_bad_gt = |ch: &[Ext10]| -> Ext10 {
+        Ext10::ONE.sub(
             eval_lt_const_mle(&ch[12..17], NUM_GDN_LAYERS).mul(eval_cmp_ij_mle(
                 &ch[4..8],
                 &ch[8..12],
@@ -10297,101 +8903,91 @@ pub fn verify_full_24l_qwen35_receipt(
             )),
         )
     };
-    let z_g1 = tr.squeeze_ext4_vec(b"pi_zg1", 17, true);
+    let z_g1 = z_tr.squeeze_ext10_vec(b"pi_zg1", 17, true);
     verify_wit_pub(
         "pi_gdn_gamma_zc",
-        Ext4::ZERO,
+        Ext10::ZERO,
         0,
         M0_GAMMA,
         None,
         &eval_bad_ge,
         z_g1,
-        &mut ev_cursor,
-        &mut tr,
+        &mut term_cur,
+        &mut ein_cur,
         &mut online_claims,
     )?;
-    let z_g2 = tr.squeeze_ext4_vec(b"pi_zg2", 17, true);
+    let z_g2 = z_tr.squeeze_ext10_vec(b"pi_zg2", 17, true);
     verify_wit_pub(
         "pi_gdn_lwy_slt",
-        Ext4::ZERO,
+        Ext10::ZERO,
         0,
         M0_L_WY,
         None,
         &eval_bad_gt,
         z_g2,
-        &mut ev_cursor,
-        &mut tr,
+        &mut term_cur,
+        &mut ein_cur,
         &mut online_claims,
     )?;
-    let z_g3 = tr.squeeze_ext4_vec(b"pi_zg3", 17, true);
+    let z_g3 = z_tr.squeeze_ext10_vec(b"pi_zg3", 17, true);
     verify_wit_pub(
         "pi_gdn_awy_ut",
-        Ext4::ZERO,
+        Ext10::ZERO,
         0,
         M0_A_WY,
         None,
         &eval_bad_ge,
         z_g3,
-        &mut ev_cursor,
-        &mut tr,
+        &mut term_cur,
+        &mut ein_cur,
         &mut online_claims,
     )?;
 
-    // GQA Q-RoPE & K-RoPE:
     {
         let b2 = 2 * RGRP_STRIDE;
-        let z_rq = tr.squeeze_ext4_vec(b"rope_zq", 18, true);
-        let qhr_ev = pull_eval(
-            1,
-            M1_QH_R,
-            z_rq.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rrq_ev = pull_eval(
+        let z_rq = z_tr.squeeze_ext10_vec(b"rope_zq", 18, true);
+        let qhr_ev = pull_init_eval(1, M1_QH_R, z_rq.clone(), &mut init_cur, &mut online_claims)?;
+        let rrq_ev = pull_init_eval(
             1,
             M1_REM_ROPE_Q,
             z_rq.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let cl_qd = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"rope_q_cd", cl_qd);
+        let cl_qd = next_init_raw(&mut init_cur)?;
         let tot_q = qhr_ev
             .scale_bb(4096)
             .add(rrq_ev)
             .sub(eval_lt_const_mle(&z_rq[15..18], NUM_GQA_LAYERS).scale_bb(2048));
         let cl_qc = tot_q.sub(cl_qd);
-        fn map_q18_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+        fn map_q18_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..8],
                 &ch[8..11],
-                &[Ext4::ZERO],
+                &[Ext10::ZERO],
                 &ch[11..15],
                 &ch[15..18],
             ])
         }
-        fn map_q18_swap_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+        fn map_q18_swap_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..5],
-                &[Ext4::ONE.sub(ch[5])],
+                &[Ext10::ONE.sub(ch[5])],
                 &ch[6..8],
                 &ch[8..11],
-                &[Ext4::ZERO],
+                &[Ext10::ZERO],
                 &ch[11..15],
                 &ch[15..18],
             ])
         }
-        let eval_rdiag18 = |ch: &[Ext4]| -> Ext4 {
-            eval_lt_const_mle(&ch[15..18], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext4(
+        let eval_rdiag18 = |ch: &[Ext10]| -> Ext10 {
+            eval_lt_const_mle(&ch[15..18], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext10(
                 &luts.rope_diag_bb,
                 &concat_pts(&[&ch[..8], &ch[11..15]]),
             ))
         };
-        let eval_rcross18 = |ch: &[Ext4]| -> Ext4 {
-            eval_lt_const_mle(&ch[15..18], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext4(
+        let eval_rcross18 = |ch: &[Ext10]| -> Ext10 {
+            eval_lt_const_mle(&ch[15..18], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext10(
                 &luts.rope_cross_bb,
                 &concat_pts(&[&ch[..8], &ch[11..15]]),
             ))
@@ -10404,8 +9000,8 @@ pub fn verify_full_24l_qwen35_receipt(
             Some(map_q18_to_rms),
             &eval_rdiag18,
             z_rq.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
         verify_wit_pub(
@@ -10416,61 +9012,52 @@ pub fn verify_full_24l_qwen35_receipt(
             Some(map_q18_swap_to_rms),
             &eval_rcross18,
             z_rq,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
 
-        let z_rk = tr.squeeze_ext4_vec(b"rope_zk", 16, true);
-        let khr_ev = pull_eval(
-            1,
-            M1_KH_R,
-            z_rk.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rrk_ev = pull_eval(
+        let z_rk = z_tr.squeeze_ext10_vec(b"rope_zk", 16, true);
+        let khr_ev = pull_init_eval(1, M1_KH_R, z_rk.clone(), &mut init_cur, &mut online_claims)?;
+        let rrk_ev = pull_init_eval(
             1,
             M1_REM_ROPE_K,
             z_rk.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let cl_kd = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"rope_k_cd", cl_kd);
+        let cl_kd = next_init_raw(&mut init_cur)?;
         let tot_k = khr_ev
             .scale_bb(4096)
             .add(rrk_ev)
             .sub(eval_lt_const_mle(&z_rk[13..16], NUM_GQA_LAYERS).scale_bb(2048));
         let cl_kc = tot_k.sub(cl_kd);
-        fn map_k16_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+        fn map_k16_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..8],
-                &[ch[8], Ext4::ZERO, Ext4::ZERO, Ext4::ONE],
+                &[ch[8], Ext10::ZERO, Ext10::ZERO, Ext10::ONE],
                 &ch[9..13],
                 &ch[13..16],
             ])
         }
-        fn map_k16_swap_to_rms(ch: &[Ext4]) -> Vec<Ext4> {
+        fn map_k16_swap_to_rms(ch: &[Ext10]) -> Vec<Ext10> {
             concat_pts(&[
                 &ch[..5],
-                &[Ext4::ONE.sub(ch[5])],
+                &[Ext10::ONE.sub(ch[5])],
                 &ch[6..8],
-                &[ch[8], Ext4::ZERO, Ext4::ZERO, Ext4::ONE],
+                &[ch[8], Ext10::ZERO, Ext10::ZERO, Ext10::ONE],
                 &ch[9..13],
                 &ch[13..16],
             ])
         }
-        let eval_rdiag16 = |ch: &[Ext4]| -> Ext4 {
-            eval_lt_const_mle(&ch[13..16], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext4(
+        let eval_rdiag16 = |ch: &[Ext10]| -> Ext10 {
+            eval_lt_const_mle(&ch[13..16], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext10(
                 &luts.rope_diag_bb,
                 &concat_pts(&[&ch[..8], &ch[9..13]]),
             ))
         };
-        let eval_rcross16 = |ch: &[Ext4]| -> Ext4 {
-            eval_lt_const_mle(&ch[13..16], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext4(
+        let eval_rcross16 = |ch: &[Ext10]| -> Ext10 {
+            eval_lt_const_mle(&ch[13..16], NUM_GQA_LAYERS).mul(mle_eval_bb_at_ext10(
                 &luts.rope_cross_bb,
                 &concat_pts(&[&ch[..8], &ch[9..13]]),
             ))
@@ -10483,8 +9070,8 @@ pub fn verify_full_24l_qwen35_receipt(
             Some(map_k16_to_rms),
             &eval_rdiag16,
             z_rk.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
         verify_wit_pub(
@@ -10495,58 +9082,50 @@ pub fn verify_full_24l_qwen35_receipt(
             Some(map_k16_swap_to_rms),
             &eval_rcross16,
             z_rk,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
     }
 
-    // GQA 14-bit causal indicator checks:
     {
-        let eval_caus = |ch: &[Ext4]| -> Ext4 {
+        let eval_caus = |ch: &[Ext10]| -> Ext10 {
             eval_lt_const_mle(&ch[11..14], NUM_GQA_LAYERS).mul(eval_cmp_ij_mle(
                 &ch[4..8],
                 &ch[..4],
                 false,
             ))
         };
-        let eval_non_caus = |ch: &[Ext4]| -> Ext4 { Ext4::ONE.sub(eval_caus(ch)) };
-        let zc1 = tr.squeeze_ext4_vec(b"gqa_zc1", 14, true);
+        let eval_non_caus = |ch: &[Ext10]| -> Ext10 { Ext10::ONE.sub(eval_caus(ch)) };
+        let zc1 = z_tr.squeeze_ext10_vec(b"gqa_zc1", 14, true);
         verify_wit_pub(
             "pi_gqa_sc_caus",
-            Ext4::ZERO,
+            Ext10::ZERO,
             1,
             M1_SC_Q8,
             None,
             &eval_non_caus,
             zc1,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
-        let zc2 = tr.squeeze_ext4_vec(b"gqa_zc2", 14, true);
+        let zc2 = z_tr.squeeze_ext10_vec(b"gqa_zc2", 14, true);
         verify_wit_pub(
             "pi_gqa_sel_caus",
-            Ext4::ZERO,
+            Ext10::ZERO,
             1,
             M1_SEL_MAX,
             None,
             &eval_non_caus,
             zc2,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
 
-        let zc3 = tr.squeeze_ext4_vec(b"gqa_zc3", 14, true);
-        let usm_ev = pull_eval(
-            1,
-            M1_U_SM,
-            zc3.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let zc3 = z_tr.squeeze_ext10_vec(b"gqa_zc3", 14, true);
+        let usm_ev = pull_init_eval(1, M1_U_SM, zc3.clone(), &mut init_cur, &mut online_claims)?;
         let (ch3, wr3) = verify_wit_pub(
             "pi_gqa_usm_caus",
             usm_ev,
@@ -10555,35 +9134,28 @@ pub fn verify_full_24l_qwen35_receipt(
             None,
             &eval_caus,
             zc3,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
-        online_claims[1].push(JointLinearClaimExt4 {
+        online_claims[1].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_M_MAX,
                     point: ch3[4..].to_vec(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_SC_Q8,
                     point: ch3,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
             rhs: wr3,
         });
 
-        let zc4 = tr.squeeze_ext4_vec(b"gqa_zc4", 14, true);
-        let esm_ev = pull_eval(
-            1,
-            M1_E_SM,
-            zc4.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let zc4 = z_tr.squeeze_ext10_vec(b"gqa_zc4", 14, true);
+        let esm_ev = pull_init_eval(1, M1_E_SM, zc4.clone(), &mut init_cur, &mut online_claims)?;
         verify_wit_pub(
             "pi_gqa_esm_caus",
             esm_ev,
@@ -10592,32 +9164,31 @@ pub fn verify_full_24l_qwen35_receipt(
             None,
             &eval_caus,
             zc4,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
 
-        let zc5 = tr.squeeze_ext4_vec(b"gqa_zc5", 14, true);
+        let zc5 = z_tr.squeeze_ext10_vec(b"gqa_zc5", 14, true);
         verify_wit_pub(
             "pi_gqa_psm_caus",
-            Ext4::ZERO,
+            Ext10::ZERO,
             1,
             M1_P_SM,
             None,
             &eval_non_caus,
             zc5,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
 
-        let zc6 = tr.squeeze_ext4_vec(b"gqa_zc6", 14, true);
-        let dpsm_ev = pull_eval(
+        let zc6 = z_tr.squeeze_ext10_vec(b"gqa_zc6", 14, true);
+        let dpsm_ev = pull_init_eval(
             1,
             M1_DIFF_PSM,
             zc6.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let (ch6, wr6) = verify_wit_pub(
@@ -10628,41 +9199,39 @@ pub fn verify_full_24l_qwen35_receipt(
             None,
             &eval_caus,
             zc6,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
-        online_claims[1].push(JointLinearClaimExt4 {
+        online_claims[1].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM,
                     point: ch6[4..].to_vec(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_REM_PSM,
                     point: ch6,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: wr6.add(Ext4::ONE),
+            rhs: wr6.add(Ext10::ONE),
         });
     }
 
-    // `pi_rms{0,1,2}_dnorm`:
     for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
         let spec = ["pi_rms0_dnorm", "pi_rms1_dnorm", "pi_rms2_dnorm"][g_idx];
         let b = cfg.grp * RGRP_STRIDE;
-        let zr = tr.squeeze_ext4_vec(b"rmsdn_zr", cfg.m_row, true);
-        let dn_ev = pull_eval(
+        let zr = z_tr.squeeze_ext10_vec(b"rmsdn_zr", cfg.m_row, true);
+        let dn_ev = pull_init_eval(
             3,
             b + RGRP_DIFF_NORM,
             zr.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let eval_act = |ch: &[Ext4]| -> Ext4 { eval_rms_group_act_mle(g_idx, ch) };
+        let eval_act = |ch: &[Ext10]| -> Ext10 { eval_rms_group_act_mle(g_idx, ch) };
         let (chr, wr) = verify_wit_pub(
             spec,
             dn_ev,
@@ -10671,259 +9240,198 @@ pub fn verify_full_24l_qwen35_receipt(
             None,
             &eval_act,
             zr,
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
+            &mut ein_cur,
             &mut online_claims,
         )?;
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_POW4,
                     point: chr.clone(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RNORM,
                     point: chr,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: wr.add(Ext4::ONE),
+            rhs: wr.add(Ext10::ONE),
         });
     }
 
     // Step E: Verify all `29` `sec_sec_proofs`:
     let mut ss_idx = 0usize;
-    // 1. `ss_gdn_gamma_rec`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z17 = tr.squeeze_ext4_vec(b"gmrec_z", 17, true);
-        let gm_ev = pull_eval(
-            0,
-            M0_GAMMA,
-            z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rgm_ev = pull_eval(
+        let z17 = z_tr.squeeze_ext10_vec(b"gmrec_z", 17, true);
+        let gm_ev = pull_init_eval(0, M0_GAMMA, z17.clone(), &mut init_cur, &mut online_claims)?;
+        let rgm_ev = pull_init_eval(
             0,
             M0_REM_GAMMA,
             z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let g_act = eval_lt_const_mle(&z17[12..17], NUM_GDN_LAYERS);
-        let i_diag = g_act.mul(eq_mle_ext4(&z17[4..8], &z17[8..12]));
+        let i_diag = g_act.mul(eq_mle_ext10(&z17[4..8], &z17[8..12]));
         let i_gt = g_act.mul(eval_cmp_ij_mle(&z17[4..8], &z17[8..12], true));
         let claim = gm_ev
             .sub(i_diag.scale_bb(512))
             .scale_bb(4096)
             .add(rgm_ev)
             .sub(i_gt.scale_bb(2048));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 17, 0, &z17, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let eq_i = build_eq_table_lsb_ext4(&ch[4..8]);
-        let eq_j = build_eq_table_lsb_ext4(&ch[8..12]);
+        let (rho, ch, term) = check_ein(claim, 17, 0, &z17, &sp.prf, &mut ein_cur)?;
+        let eq_i = build_eq_table_lsb_ext10(&ch[4..8]);
+        let eq_j = build_eq_table_lsb_ext10(&ch[8..12]);
         let mut terms_gp = Vec::with_capacity(120);
         for (j, &eq_j_val) in eq_j.iter().enumerate() {
             for ip in j..15 {
-                terms_gp.push(LinearTermExt4::PointEval {
+                terms_gp.push(LinearTermExt10::PointEval {
                     subtable: M0_GAMMA,
                     point: concat_pts(&[
                         &ch[..4],
-                        &bits_to_ext4(ip, 4),
-                        &bits_to_ext4(j, 4),
+                        &bits_to_ext10(ip, 4),
+                        &bits_to_ext10(j, 4),
                         &ch[12..17],
                     ]),
                     weight: eq_i[ip + 1].mul(eq_j_val),
                 });
             }
         }
-        online_claims[0].push(JointLinearClaimExt4 {
+        online_claims[0].push(JointLinearClaimExt10 {
             terms: terms_gp,
             rhs: sp.left_at_r,
         });
-        let al_ev = pull_eval(
+        let al_ev = pull_term_eval(
             0,
             M0_ALPHA_Q12,
             concat_pts(&[&ch[..8], &ch[12..17]]),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_gamma_rec", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_gamma_rec", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(sp.left_at_r).mul(al_ev)),
+            term.sub(eq_mle_ext10(&z17, &ch).mul(sp.left_at_r).mul(al_ev)),
         ));
     }
 
-    // 2. `ss_gdn_dkk`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z_h = tr.squeeze_ext4_vec(b"dkk_zh", 4, true);
-        let z_i = tr.squeeze_ext4_vec(b"dkk_zi", 4, true);
-        let z_j = tr.squeeze_ext4_vec(b"dkk_zj", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"dkk_zg", 5, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"dkk_zh", 4, true);
+        let z_i = z_tr.squeeze_ext10_vec(b"dkk_zi", 4, true);
+        let z_j = z_tr.squeeze_ext10_vec(b"dkk_zj", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"dkk_zg", 5, true);
         let pt17 = concat_pts(&[&z_h, &z_i, &z_j, &z_g]);
-        let dkk_ev = pull_eval(
-            0,
-            M0_DKK,
-            pt17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rdkk_ev = pull_eval(
-            0,
-            M0_REM_DKK,
-            pt17,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let dkk_ev = pull_init_eval(0, M0_DKK, pt17.clone(), &mut init_cur, &mut online_claims)?;
+        let rdkk_ev = pull_init_eval(0, M0_REM_DKK, pt17, &mut init_cur, &mut online_claims)?;
         let claim = dkk_ev
             .scale_bb(512)
             .add(rdkk_ev)
             .sub(eval_lt_const_mle(&z_g, NUM_GDN_LAYERS).scale_bb(256));
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 9, 7, &z_hg, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let r_val = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"dkk_rr", r_val);
+        let (rho, ch, term) = check_ein(claim, 9, 7, &z_hg, &sp.prf, &mut ein_cur)?;
+        let r_val = next_term_raw(&mut term_cur)?;
         let (r_h, r_g, r_d) = (&ch[..4], &ch[4..9], &ch[9..16]);
-        let eq_rg = build_eq_table_lsb_ext4(r_g);
+        let eq_rg = build_eq_table_lsb_ext10(r_g);
         let b1 = RGRP_STRIDE;
         let mut t_i = Vec::with_capacity(18);
         let mut t_j = Vec::with_capacity(18);
         for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
-            let gkb = bits_to_ext4(3 * g + 1, 6);
-            t_i.push(LinearTermExt4::PointEval {
+            let gkb = bits_to_ext10(3 * g + 1, 6);
+            t_i.push(LinearTermExt10::PointEval {
                 subtable: b1 + RGRP_YOUT,
                 point: concat_pts(&[r_d, r_h, &z_i, &gkb]),
                 weight: eq_rg_g,
             });
-            t_j.push(LinearTermExt4::PointEval {
+            t_j.push(LinearTermExt10::PointEval {
                 subtable: b1 + RGRP_YOUT,
                 point: concat_pts(&[r_d, r_h, &z_j, &gkb]),
                 weight: eq_rg_g,
             });
         }
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: t_i,
             rhs: sp.left_at_r,
         });
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: t_j,
             rhs: r_val,
         });
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_dkk", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_dkk", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch[..9]).mul(sp.left_at_r).mul(r_val)),
+            term.sub(eq_mle_ext10(&z_hg, &ch[..9]).mul(sp.left_at_r).mul(r_val)),
         ));
     }
 
-    // 3. `ss_gdn_bg`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z17 = tr.squeeze_ext4_vec(b"bg_z", 17, true);
-        let bg_ev = pull_eval(
-            0,
-            M0_BG,
-            z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rbg_ev = pull_eval(
-            0,
-            M0_REM_BG,
-            z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let z17 = z_tr.squeeze_ext10_vec(b"bg_z", 17, true);
+        let bg_ev = pull_init_eval(0, M0_BG, z17.clone(), &mut init_cur, &mut online_claims)?;
+        let rbg_ev = pull_init_eval(0, M0_REM_BG, z17.clone(), &mut init_cur, &mut online_claims)?;
         let claim = bg_ev
             .scale_bb(1024)
             .add(rbg_ev)
             .sub(eval_lt_const_mle(&z17[12..17], NUM_GDN_LAYERS).scale_bb(512));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 17, 0, &z17, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let b_ev = pull_eval(
+        let (rho, ch, term) = check_ein(claim, 17, 0, &z17, &sp.prf, &mut ein_cur)?;
+        let b_ev = pull_term_eval(
             0,
             M0_BETA_Q10,
             concat_pts(&[&ch[..8], &ch[12..17]]),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
         if sp.left_at_r != b_ev {
             return Err("ss_gdn_bg left_at_r mismatch".into());
         }
-        let gm_ev = pull_eval(
-            0,
-            M0_GAMMA,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_bg", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let gm_ev = pull_term_eval(0, M0_GAMMA, ch.clone(), &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_bg", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(sp.left_at_r).mul(gm_ev)),
+            term.sub(eq_mle_ext10(&z17, &ch).mul(sp.left_at_r).mul(gm_ev)),
         ));
     }
 
-    // 4. `ss_gdn_lwy`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z17 = tr.squeeze_ext4_vec(b"lwy_z", 17, true);
-        let lwy_ev = pull_eval(
-            0,
-            M0_L_WY,
-            z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rlwy_ev = pull_eval(
+        let z17 = z_tr.squeeze_ext10_vec(b"lwy_z", 17, true);
+        let lwy_ev = pull_init_eval(0, M0_L_WY, z17.clone(), &mut init_cur, &mut online_claims)?;
+        let rlwy_ev = pull_init_eval(
             0,
             M0_REM_LWY,
             z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let i_gt = eval_lt_const_mle(&z17[12..17], NUM_GDN_LAYERS).mul(eval_cmp_ij_mle(
@@ -10932,145 +9440,111 @@ pub fn verify_full_24l_qwen35_receipt(
             true,
         ));
         let claim = lwy_ev.scale_bb(512).add(rlwy_ev).sub(i_gt.scale_bb(256));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 17, 0, &z17, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let eq_i = build_eq_table_lsb_ext4(&ch[4..8]);
-        let eq_j = build_eq_table_lsb_ext4(&ch[8..12]);
+        let (rho, ch, term) = check_ein(claim, 17, 0, &z17, &sp.prf, &mut ein_cur)?;
+        let eq_i = build_eq_table_lsb_ext10(&ch[4..8]);
+        let eq_j = build_eq_table_lsb_ext10(&ch[8..12]);
         let mut dkk_terms = Vec::with_capacity(120);
         for (j, &eq_j_val) in eq_j.iter().enumerate() {
             for (i, &eq_i_val) in eq_i.iter().enumerate().skip(j + 1) {
-                dkk_terms.push(LinearTermExt4::PointEval {
+                dkk_terms.push(LinearTermExt10::PointEval {
                     subtable: M0_DKK,
                     point: concat_pts(&[
                         &ch[..4],
-                        &bits_to_ext4(i, 4),
-                        &bits_to_ext4(j, 4),
+                        &bits_to_ext10(i, 4),
+                        &bits_to_ext10(j, 4),
                         &ch[12..17],
                     ]),
                     weight: eq_i_val.mul(eq_j_val),
                 });
             }
         }
-        online_claims[0].push(JointLinearClaimExt4 {
+        online_claims[0].push(JointLinearClaimExt10 {
             terms: dkk_terms,
             rhs: sp.left_at_r,
         });
-        let bg_ev = pull_eval(
-            0,
-            M0_BG,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_lwy", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let bg_ev = pull_term_eval(0, M0_BG, ch.clone(), &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_lwy", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(sp.left_at_r).mul(bg_ev)),
+            term.sub(eq_mle_ext10(&z17, &ch).mul(sp.left_at_r).mul(bg_ev)),
         ));
     }
 
-    // 5. `ss_gdn_dqk`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z_h = tr.squeeze_ext4_vec(b"dqk_zh", 4, true);
-        let z_i = tr.squeeze_ext4_vec(b"dqk_zi", 4, true);
-        let z_j = tr.squeeze_ext4_vec(b"dqk_zj", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"dqk_zg", 5, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"dqk_zh", 4, true);
+        let z_i = z_tr.squeeze_ext10_vec(b"dqk_zi", 4, true);
+        let z_j = z_tr.squeeze_ext10_vec(b"dqk_zj", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"dqk_zg", 5, true);
         let pt17 = concat_pts(&[&z_h, &z_i, &z_j, &z_g]);
-        let dqk_ev = pull_eval(
-            0,
-            M0_DQK,
-            pt17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rdqk_ev = pull_eval(
-            0,
-            M0_REM_DQK,
-            pt17,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let dqk_ev = pull_init_eval(0, M0_DQK, pt17.clone(), &mut init_cur, &mut online_claims)?;
+        let rdqk_ev = pull_init_eval(0, M0_REM_DQK, pt17, &mut init_cur, &mut online_claims)?;
         let claim = dqk_ev
             .scale_bb(724)
             .add(rdqk_ev)
             .sub(eval_lt_const_mle(&z_g, NUM_GDN_LAYERS).scale_bb(362));
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 9, 7, &z_hg, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let r_val = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"dqk_rr", r_val);
+        let (rho, ch, term) = check_ein(claim, 9, 7, &z_hg, &sp.prf, &mut ein_cur)?;
+        let r_val = next_term_raw(&mut term_cur)?;
         let (r_h, r_g, r_d) = (&ch[..4], &ch[4..9], &ch[9..16]);
-        let eq_rg = build_eq_table_lsb_ext4(r_g);
+        let eq_rg = build_eq_table_lsb_ext10(r_g);
         let b1 = RGRP_STRIDE;
         let mut t_i = Vec::with_capacity(18);
         let mut t_j = Vec::with_capacity(18);
         for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
-            t_i.push(LinearTermExt4::PointEval {
+            t_i.push(LinearTermExt10::PointEval {
                 subtable: b1 + RGRP_YOUT,
-                point: concat_pts(&[r_d, r_h, &z_i, &bits_to_ext4(3 * g, 6)]),
+                point: concat_pts(&[r_d, r_h, &z_i, &bits_to_ext10(3 * g, 6)]),
                 weight: eq_rg_g,
             });
-            t_j.push(LinearTermExt4::PointEval {
+            t_j.push(LinearTermExt10::PointEval {
                 subtable: b1 + RGRP_YOUT,
-                point: concat_pts(&[r_d, r_h, &z_j, &bits_to_ext4(3 * g + 1, 6)]),
+                point: concat_pts(&[r_d, r_h, &z_j, &bits_to_ext10(3 * g + 1, 6)]),
                 weight: eq_rg_g,
             });
         }
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: t_i,
             rhs: sp.left_at_r,
         });
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: t_j,
             rhs: r_val,
         });
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_dqk", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_dqk", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch[..9]).mul(sp.left_at_r).mul(r_val)),
+            term.sub(eq_mle_ext10(&z_hg, &ch[..9]).mul(sp.left_at_r).mul(r_val)),
         ));
     }
 
-    // 6. `ss_gdn_awy`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z17 = tr.squeeze_ext4_vec(b"awy_z", 17, true);
-        let awy_ev = pull_eval(
-            0,
-            M0_A_WY,
-            z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rawy_ev = pull_eval(
+        let z17 = z_tr.squeeze_ext10_vec(b"awy_z", 17, true);
+        let awy_ev = pull_init_eval(0, M0_A_WY, z17.clone(), &mut init_cur, &mut online_claims)?;
+        let rawy_ev = pull_init_eval(
             0,
             M0_REM_AWY,
             z17.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let i_ge = eval_lt_const_mle(&z17[12..17], NUM_GDN_LAYERS).mul(eval_cmp_ij_mle(
@@ -11079,614 +9553,463 @@ pub fn verify_full_24l_qwen35_receipt(
             false,
         ));
         let claim = awy_ev.scale_bb(512).add(rawy_ev).sub(i_ge.scale_bb(256));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 17, 0, &z17, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let dqk_ev = pull_eval(
-            0,
-            M0_DQK,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let (rho, ch, term) = check_ein(claim, 17, 0, &z17, &sp.prf, &mut ein_cur)?;
+        let dqk_ev = pull_term_eval(0, M0_DQK, ch.clone(), &mut term_cur, &mut online_claims)?;
         if sp.left_at_r != dqk_ev {
             return Err("ss_gdn_awy left_at_r mismatch".into());
         }
-        let gm_ev = pull_eval(
-            0,
-            M0_GAMMA,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_awy", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let gm_ev = pull_term_eval(0, M0_GAMMA, ch.clone(), &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_awy", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z17, &ch).mul(sp.left_at_r).mul(gm_ev)),
+            term.sub(eq_mle_ext10(&z17, &ch).mul(sp.left_at_r).mul(gm_ev)),
         ));
     }
 
-    // 7. `ss_gdn_vbeta`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z20 = tr.squeeze_ext4_vec(b"vb_z", 20, true);
-        let vb_ev = pull_eval(
-            0,
-            M0_V_BETA,
-            z20.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rvb_ev = pull_eval(
+        let z20 = z_tr.squeeze_ext10_vec(b"vb_z", 20, true);
+        let vb_ev = pull_init_eval(0, M0_V_BETA, z20.clone(), &mut init_cur, &mut online_claims)?;
+        let rvb_ev = pull_init_eval(
             0,
             M0_REM_VBETA,
             z20.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let claim = vb_ev
             .scale_bb(256)
             .add(rvb_ev)
             .sub(eval_lt_const_mle(&z20[15..20], NUM_GDN_LAYERS).scale_bb(128));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 20, 0, &z20, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let eq_rg = build_eq_table_lsb_ext4(&ch[15..20]);
-        let b_terms: Vec<LinearTermExt4> = (0..NUM_GDN_LAYERS)
-            .map(|g| LinearTermExt4::PointEval {
+        let (rho, ch, term) = check_ein(claim, 20, 0, &z20, &sp.prf, &mut ein_cur)?;
+        let eq_rg = build_eq_table_lsb_ext10(&ch[15..20]);
+        let b_terms: Vec<LinearTermExt10> = (0..NUM_GDN_LAYERS)
+            .map(|g| LinearTermExt10::PointEval {
                 subtable: M0_BETA_Q10,
-                point: concat_pts(&[&ch[7..15], &bits_to_ext4(g, 5)]),
+                point: concat_pts(&[&ch[7..15], &bits_to_ext10(g, 5)]),
                 weight: eq_rg[g],
             })
             .collect();
-        online_claims[0].push(JointLinearClaimExt4 {
+        online_claims[0].push(JointLinearClaimExt10 {
             terms: b_terms,
             rhs: sp.left_at_r,
         });
-        let vr_pt = concat_pts(&[&ch[..11], &[Ext4::ZERO, Ext4::ONE], &ch[11..20]]);
-        let vr_ev = pull_eval(
-            0,
-            M0_CONV_SILU,
-            vr_pt,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_vbeta", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let vr_pt = concat_pts(&[&ch[..11], &[Ext10::ZERO, Ext10::ONE], &ch[11..20]]);
+        let vr_ev = pull_term_eval(0, M0_CONV_SILU, vr_pt, &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_vbeta", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z20, &ch).mul(sp.left_at_r).mul(vr_ev)),
+            term.sub(eq_mle_ext10(&z20, &ch).mul(sp.left_at_r).mul(vr_ev)),
         ));
     }
 
-    // 8 & 9: `ss_gdn_uwy_solve` & `ss_gdn_ywy_read`:
     for (spec, mat_st, out_st, rem_st, is_solve) in [
         ("ss_gdn_uwy_solve", M0_L_WY, M0_U_WY, M0_REM_UWY, true),
         ("ss_gdn_ywy_read", M0_A_WY, M0_Y_WY, M0_REM_YWY, false),
     ] {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z_d = tr.squeeze_ext4_vec(b"wy_zd", 7, true);
-        let z_h = tr.squeeze_ext4_vec(b"wy_zh", 4, true);
-        let z_i = tr.squeeze_ext4_vec(b"wy_zi", 4, true);
-        let z_g = tr.squeeze_ext4_vec(b"wy_zg", 5, true);
+        let z_d = z_tr.squeeze_ext10_vec(b"wy_zd", 7, true);
+        let z_h = z_tr.squeeze_ext10_vec(b"wy_zh", 4, true);
+        let z_i = z_tr.squeeze_ext10_vec(b"wy_zi", 4, true);
+        let z_g = z_tr.squeeze_ext10_vec(b"wy_zg", 5, true);
         let pt20 = concat_pts(&[&z_d, &z_h, &z_i, &z_g]);
         let g_act = eval_lt_const_mle(&z_g, NUM_GDN_LAYERS);
         let claim = if is_solve {
-            let vb_ev = pull_eval(
+            let vb_ev = pull_init_eval(
                 0,
                 M0_V_BETA,
                 pt20.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let uw_ev = pull_eval(
-                0,
-                out_st,
-                pt20.clone(),
-                &mut ev_cursor,
-                &mut tr,
-                &mut online_claims,
-            )?;
-            let rw_ev = pull_eval(0, rem_st, pt20, &mut ev_cursor, &mut tr, &mut online_claims)?;
+            let uw_ev = pull_init_eval(0, out_st, pt20.clone(), &mut init_cur, &mut online_claims)?;
+            let rw_ev = pull_init_eval(0, rem_st, pt20, &mut init_cur, &mut online_claims)?;
             vb_ev
                 .sub(uw_ev)
                 .scale_bb(512)
                 .add(g_act.scale_bb(256))
                 .sub(rw_ev)
         } else {
-            let yw_ev = pull_eval(
-                0,
-                out_st,
-                pt20.clone(),
-                &mut ev_cursor,
-                &mut tr,
-                &mut online_claims,
-            )?;
-            let ry_ev = pull_eval(0, rem_st, pt20, &mut ev_cursor, &mut tr, &mut online_claims)?;
+            let yw_ev = pull_init_eval(0, out_st, pt20.clone(), &mut init_cur, &mut online_claims)?;
+            let ry_ev = pull_init_eval(0, rem_st, pt20, &mut init_cur, &mut online_claims)?;
             yw_ev.scale_bb(1024).add(ry_ev).sub(g_act.scale_bb(512))
         };
         let z_hg = concat_pts(&[&z_h, &z_g]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 9, 4, &z_hg, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
+        let (rho, ch, term) = check_ein(claim, 9, 4, &z_hg, &sp.prf, &mut ein_cur)?;
         let (r_h, r_g, r_j) = (&ch[..4], &ch[4..9], &ch[9..13]);
-        online_claims[0].push(JointLinearClaimExt4::point_eval(
+        online_claims[0].push(JointLinearClaimExt10::point_eval(
             mat_st,
             concat_pts(&[r_h, &z_i, r_j, r_g]),
             sp.left_at_r,
         ));
-        let u_ev = pull_eval(
+        let u_ev = pull_term_eval(
             0,
             M0_U_WY,
             concat_pts(&[&z_d, r_h, r_j, r_g]),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, spec, &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, spec, &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z_hg, &ch[..9]).mul(sp.left_at_r).mul(u_ev)),
+            term.sub(eq_mle_ext10(&z_hg, &ch[..9]).mul(sp.left_at_r).mul(u_ev)),
         ));
     }
 
-    // 10. `ss_gdn_gated`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z20 = tr.squeeze_ext4_vec(b"gg_z", 20, true);
-        let gt_ev = pull_eval(
-            0,
-            M0_GATED,
-            z20.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rgt_ev = pull_eval(
+        let z20 = z_tr.squeeze_ext10_vec(b"gg_z", 20, true);
+        let gt_ev = pull_init_eval(0, M0_GATED, z20.clone(), &mut init_cur, &mut online_claims)?;
+        let rgt_ev = pull_init_eval(
             0,
             M0_REM_GATED,
             z20.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let claim = gt_ev
             .scale_bb(256)
             .add(rgt_ev)
             .sub(eval_lt_const_mle(&z20[15..20], NUM_GDN_LAYERS).scale_bb(128));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 20, 0, &z20, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        let eq_rg = build_eq_table_lsb_ext4(&ch[15..20]);
+        let (rho, ch, term) = check_ein(claim, 20, 0, &z20, &sp.prf, &mut ein_cur)?;
+        let eq_rg = build_eq_table_lsb_ext10(&ch[15..20]);
         let b1 = RGRP_STRIDE;
         let mut yn_terms = Vec::with_capacity(18);
         for (g, &eq_rg_g) in eq_rg[..NUM_GDN_LAYERS].iter().enumerate() {
-            yn_terms.push(LinearTermExt4::PointEval {
+            yn_terms.push(LinearTermExt10::PointEval {
                 subtable: b1 + RGRP_YOUT,
-                point: concat_pts(&[&ch[..15], &bits_to_ext4(3 * g + 2, 6)]),
+                point: concat_pts(&[&ch[..15], &bits_to_ext10(3 * g + 2, 6)]),
                 weight: eq_rg_g,
             });
         }
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: yn_terms,
             rhs: sp.left_at_r,
         });
-        let zs_ev = pull_eval(
-            0,
-            M0_Z_SILU,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gdn_gated", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let zs_ev = pull_term_eval(0, M0_Z_SILU, ch.clone(), &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gdn_gated", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z20, &ch).mul(sp.left_at_r).mul(zs_ev)),
+            term.sub(eq_mle_ext10(&z20, &ch).mul(sp.left_at_r).mul(zs_ev)),
         ));
     }
 
-    // 11. `ss_gqa_qk`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z_tj = tr.squeeze_ext4_vec(b"qk_ztj", 4, true);
-        let z_ti = tr.squeeze_ext4_vec(b"qk_zti", 4, true);
-        let z_hq = tr.squeeze_ext4_vec(b"qk_zhq", 3, true);
-        let z_q = tr.squeeze_ext4_vec(b"qk_zq", 3, true);
+        let z_tj = z_tr.squeeze_ext10_vec(b"qk_ztj", 4, true);
+        let z_ti = z_tr.squeeze_ext10_vec(b"qk_zti", 4, true);
+        let z_hq = z_tr.squeeze_ext10_vec(b"qk_zhq", 3, true);
+        let z_q = z_tr.squeeze_ext10_vec(b"qk_zq", 3, true);
         let pt14 = concat_pts(&[&z_tj, &z_ti, &z_hq, &z_q]);
-        let sc_ev = pull_eval(
-            1,
-            M1_SC_Q8,
-            pt14.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rsc_ev = pull_eval(
-            1,
-            M1_REM_SC,
-            pt14,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let sc_ev = pull_init_eval(1, M1_SC_Q8, pt14.clone(), &mut init_cur, &mut online_claims)?;
+        let rsc_ev = pull_init_eval(1, M1_REM_SC, pt14, &mut init_cur, &mut online_claims)?;
         let i_caus =
             eval_lt_const_mle(&z_q, NUM_GQA_LAYERS).mul(eval_cmp_ij_mle(&z_ti, &z_tj, false));
         let claim = sc_ev.scale_bb(64).add(rsc_ev).sub(i_caus.scale_bb(32));
         let z10 = concat_pts(&[&z_ti, &z_hq, &z_q]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 10, 8, &z10, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
+        let (rho, ch, term) = check_ein(claim, 10, 8, &z10, &sp.prf, &mut ein_cur)?;
         let (r_ti, r_hq, r_q, r_dh) = (&ch[..4], &ch[4..7], &ch[7..10], &ch[10..18]);
-        let eq_tj = build_eq_table_lsb_ext4(&z_tj);
-        let eq_rti = build_eq_table_lsb_ext4(r_ti);
-        let eq_rq = build_eq_table_lsb_ext4(r_q);
+        let eq_tj = build_eq_table_lsb_ext10(&z_tj);
+        let eq_rti = build_eq_table_lsb_ext10(r_ti);
+        let eq_rq = build_eq_table_lsb_ext10(r_q);
         let mut k_terms = Vec::with_capacity(96);
         for (q, &eq_rq_q) in eq_rq[..NUM_GQA_LAYERS].iter().enumerate() {
-            let q_bits = bits_to_ext4(q, 3);
+            let q_bits = bits_to_ext10(q, 3);
             for tj in 0..16 {
-                let mut sum_ti = Ext4::ZERO;
+                let mut sum_ti = Ext10::ZERO;
                 for &eti in &eq_rti[tj..16] {
                     sum_ti = sum_ti.add(eti);
                 }
-                k_terms.push(LinearTermExt4::PointEval {
+                k_terms.push(LinearTermExt10::PointEval {
                     subtable: M1_KH_R,
-                    point: concat_pts(&[r_dh, &[r_hq[2]], &bits_to_ext4(tj, 4), &q_bits]),
+                    point: concat_pts(&[r_dh, &[r_hq[2]], &bits_to_ext10(tj, 4), &q_bits]),
                     weight: eq_rq_q.mul(eq_tj[tj]).mul(sum_ti),
                 });
             }
         }
-        online_claims[1].push(JointLinearClaimExt4 {
+        online_claims[1].push(JointLinearClaimExt10 {
             terms: k_terms,
             rhs: sp.left_at_r,
         });
-        let q_ev = pull_eval(
+        let q_ev = pull_term_eval(
             1,
             M1_QH_R,
             concat_pts(&[r_dh, r_hq, r_ti, r_q]),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_qk", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gqa_qk", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z10, &ch[..10]).mul(sp.left_at_r).mul(q_ev)),
+            term.sub(eq_mle_ext10(&z10, &ch[..10]).mul(sp.left_at_r).mul(q_ev)),
         ));
     }
 
-    // 12. `ss_gqa_sel_bool`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z14 = tr.squeeze_ext4_vec(b"selb_z", 14, true);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(Ext4::ZERO, 14, 0, &z14, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
+        let z14 = z_tr.squeeze_ext10_vec(b"selb_z", 14, true);
+        let (rho, ch, term) = check_ein(Ext10::ZERO, 14, 0, &z14, &sp.prf, &mut ein_cur)?;
+        online_claims[1].push(JointLinearClaimExt10::point_eval(
             M1_SEL_MAX,
             ch.clone(),
             sp.left_at_r,
         ));
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_sel_bool", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gqa_sel_bool", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
             term.sub(
-                eq_mle_ext4(&z14, &ch)
+                eq_mle_ext10(&z14, &ch)
                     .mul(sp.left_at_r)
-                    .mul(Ext4::ONE.sub(sp.left_at_r)),
+                    .mul(Ext10::ONE.sub(sp.left_at_r)),
             ),
         ));
     }
 
-    // 13. `ss_gqa_sel_max`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z14 = tr.squeeze_ext4_vec(b"selm_z", 14, true);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(Ext4::ZERO, 14, 0, &z14, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
+        let z14 = z_tr.squeeze_ext10_vec(b"selm_z", 14, true);
+        let (rho, ch, term) = check_ein(Ext10::ZERO, 14, 0, &z14, &sp.prf, &mut ein_cur)?;
+        online_claims[1].push(JointLinearClaimExt10::point_eval(
             M1_SEL_MAX,
             ch.clone(),
             sp.left_at_r,
         ));
-        let m_ev = pull_eval(
+        let m_ev = pull_term_eval(
             1,
             M1_M_MAX,
             ch[4..].to_vec(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let sc_ev = pull_eval(
-            1,
-            M1_SC_Q8,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_sel_max", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let sc_ev = pull_term_eval(1, M1_SC_Q8, ch.clone(), &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gqa_sel_max", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
             term.sub(
-                eq_mle_ext4(&z14, &ch)
+                eq_mle_ext10(&z14, &ch)
                     .mul(sp.left_at_r)
                     .mul(m_ev.sub(sc_ev)),
             ),
         ));
     }
 
-    // 14. `ss_gqa_psm_div`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z14 = tr.squeeze_ext4_vec(b"psmd_z", 14, true);
-        let esm_ev = pull_eval(
-            1,
-            M1_E_SM,
-            z14.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rpsm_ev = pull_eval(
+        let z14 = z_tr.squeeze_ext10_vec(b"psmd_z", 14, true);
+        let esm_ev = pull_init_eval(1, M1_E_SM, z14.clone(), &mut init_cur, &mut online_claims)?;
+        let rpsm_ev = pull_init_eval(
             1,
             M1_REM_PSM,
             z14.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let claim = esm_ev.scale_bb(2048).sub(rpsm_ev);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 14, 0, &z14, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
+        let (rho, ch, term) = check_ein(claim, 14, 0, &z14, &sp.prf, &mut ein_cur)?;
+        online_claims[1].push(JointLinearClaimExt10::point_eval(
             M1_Z_SM,
             ch[4..].to_vec(),
             sp.left_at_r,
         ));
-        let p_ev = pull_eval(
-            1,
-            M1_P_SM,
-            ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_psm_div", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let p_ev = pull_term_eval(1, M1_P_SM, ch.clone(), &mut term_cur, &mut online_claims)?;
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gqa_psm_div", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z14, &ch).mul(sp.left_at_r).mul(p_ev)),
+            term.sub(eq_mle_ext10(&z14, &ch).mul(sp.left_at_r).mul(p_ev)),
         ));
     }
 
-    // 15. `ss_gqa_pv`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z_dh = tr.squeeze_ext4_vec(b"pv_zdh", 8, true);
-        let z_hq = tr.squeeze_ext4_vec(b"pv_zhq", 3, true);
-        let z_ti = tr.squeeze_ext4_vec(b"pv_zti", 4, true);
-        let z_q = tr.squeeze_ext4_vec(b"pv_zq", 3, true);
+        let z_dh = z_tr.squeeze_ext10_vec(b"pv_zdh", 8, true);
+        let z_hq = z_tr.squeeze_ext10_vec(b"pv_zhq", 3, true);
+        let z_ti = z_tr.squeeze_ext10_vec(b"pv_zti", 4, true);
+        let z_q = z_tr.squeeze_ext10_vec(b"pv_zq", 3, true);
         let pt18 = concat_pts(&[&z_dh, &z_hq, &z_ti, &z_q]);
-        let aoh_ev = pull_eval(
-            1,
-            M1_AO_H,
-            pt18.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let raoh_ev = pull_eval(
-            1,
-            M1_REM_AOH,
-            pt18,
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
+        let aoh_ev = pull_init_eval(1, M1_AO_H, pt18.clone(), &mut init_cur, &mut online_claims)?;
+        let raoh_ev = pull_init_eval(1, M1_REM_AOH, pt18, &mut init_cur, &mut online_claims)?;
         let claim = aoh_ev
             .scale_bb(2048)
             .add(raoh_ev)
             .sub(eval_lt_const_mle(&z_q, NUM_GQA_LAYERS).scale_bb(1024));
         let z6 = concat_pts(&[&z_hq, &z_q]);
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 6, 4, &z6, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
+        let (rho, ch, term) = check_ein(claim, 6, 4, &z6, &sp.prf, &mut ein_cur)?;
         let (r_hq, r_q, r_tj) = (&ch[..3], &ch[3..6], &ch[6..10]);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
+        online_claims[1].push(JointLinearClaimExt10::point_eval(
             M1_P_SM,
             concat_pts(&[r_tj, &z_ti, r_hq, r_q]),
             sp.left_at_r,
         ));
-        let v_ev = pull_eval(
+        let v_ev = pull_term_eval(
             1,
             M1_V_PROJ,
             concat_pts(&[&z_dh, &[r_hq[2]], r_tj, r_q]),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_pv", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gqa_pv", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z6, &ch[..6]).mul(sp.left_at_r).mul(v_ev)),
+            term.sub(eq_mle_ext10(&z6, &ch[..6]).mul(sp.left_at_r).mul(v_ev)),
         ));
     }
 
-    // 16. `ss_gqa_aog`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z18 = tr.squeeze_ext4_vec(b"aog_z", 18, true);
-        let aog_ev = pull_eval(
-            1,
-            M1_AO_G,
-            z18.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let raog_ev = pull_eval(
+        let z18 = z_tr.squeeze_ext10_vec(b"aog_z", 18, true);
+        let aog_ev = pull_init_eval(1, M1_AO_G, z18.clone(), &mut init_cur, &mut online_claims)?;
+        let raog_ev = pull_init_eval(
             1,
             M1_REM_AOG,
             z18.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let claim = aog_ev
             .scale_bb(1024)
             .add(raog_ev)
             .sub(eval_lt_const_mle(&z18[15..18], NUM_GQA_LAYERS).scale_bb(512));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 18, 0, &z18, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        online_claims[1].push(JointLinearClaimExt4::point_eval(
+        let (rho, ch, term) = check_ein(claim, 18, 0, &z18, &sp.prf, &mut ein_cur)?;
+        online_claims[1].push(JointLinearClaimExt10::point_eval(
             M1_AO_H,
             ch.clone(),
             sp.left_at_r,
         ));
-        let sg_ev = pull_eval(
+        let sg_ev = pull_term_eval(
             1,
             M1_SIG_GATE,
             ch.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut term_cur,
             &mut online_claims,
         )?;
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_gqa_aog", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_gqa_aog", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
             Vec::new(),
             gm_limb_ids,
             &w_at,
             rho,
-            term.sub(eq_mle_ext4(&z18, &ch).mul(sp.left_at_r).mul(sg_ev)),
+            term.sub(eq_mle_ext10(&z18, &ch).mul(sp.left_at_r).mul(sg_ev)),
         ));
     }
 
-    // 17. `ss_mlp_swiglu`:
     {
         let sp = &receipt.sec_sec_proofs[ss_idx];
         ss_idx += 1;
-        let z21 = tr.squeeze_ext4_vec(b"swg_z", 21, true);
-        let sw_ev = pull_eval(
-            2,
-            M2_SWIGLU,
-            z21.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let rsw_ev = pull_eval(
+        let z21 = z_tr.squeeze_ext10_vec(b"swg_z", 21, true);
+        let sw_ev = pull_init_eval(2, M2_SWIGLU, z21.clone(), &mut init_cur, &mut online_claims)?;
+        let rsw_ev = pull_init_eval(
             2,
             M2_REM_SWIGLU,
             z21.clone(),
-            &mut ev_cursor,
-            &mut tr,
+            &mut init_cur,
             &mut online_claims,
         )?;
         let act_mlp =
             eval_lt_const_mle(&z21[..12], D_FF).mul(eval_lt_const_mle(&z21[16..21], NUM_LAYERS));
         let claim = sw_ev.scale_bb(512).add(rsw_ev).sub(act_mlp.scale_bb(256));
-        let (rho, ch, term) = verify_gmask_einsum_ext4(claim, 21, 0, &z21, &sp.prf, &mut tr)?;
-        tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-        online_claims[2].push(JointLinearClaimExt4::point_eval(
+        let (rho, ch, term) = check_ein(claim, 21, 0, &z21, &sp.prf, &mut ein_cur)?;
+        online_claims[2].push(JointLinearClaimExt10::point_eval(
             M2_GATE_SILU,
             ch.clone(),
             sp.left_at_r,
         ));
-        let (w_sum, w_at) = GMaskExt4::build_spec_weights(&gm_specs, "ss_mlp_swiglu", &ch);
-        online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+        let (w_sum, w_at) = GMaskExt10::build_spec_weights(&gm_specs, "ss_mlp_swiglu", &ch);
+        online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
             gm_limb_ids,
             &w_sum,
             sp.prf.gmask_sum,
         ));
-        online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
-            vec![LinearTermExt4::PointEval {
+        online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
+            vec![LinearTermExt10::PointEval {
                 subtable: M2_MLP_UP,
                 point: ch.clone(),
-                weight: eq_mle_ext4(&z21, &ch).mul(sp.left_at_r),
+                weight: eq_mle_ext10(&z21, &ch).mul(sp.left_at_r),
             }],
             gm_limb_ids,
             &w_at,
@@ -11695,24 +10018,23 @@ pub fn verify_full_24l_qwen35_receipt(
         ));
     }
 
-    // 18..29: `RMSNorm` `4 × 3` bilinear checks:
     let discharge_rms_xin_ver =
         |g_idx: usize,
-         pt: &[Ext4],
-         expected_val: Ext4,
-         onl_cl: &mut [Vec<JointLinearClaimExt4>; 4]| {
+         pt: &[Ext10],
+         expected_val: Ext10,
+         onl_cl: &mut [Vec<JointLinearClaimExt10>; 4]| {
             match g_idx {
                 0 => {
                     let s5 = pt[19];
                     let pt19 = pt[..19].to_vec();
-                    onl_cl[2].push(JointLinearClaimExt4 {
+                    onl_cl[2].push(JointLinearClaimExt10 {
                         terms: vec![
-                            LinearTermExt4::PointEval {
+                            LinearTermExt10::PointEval {
                                 subtable: M2_H_IN,
                                 point: pt19.clone(),
-                                weight: Ext4::ONE.sub(s5),
+                                weight: Ext10::ONE.sub(s5),
                             },
-                            LinearTermExt4::PointEval {
+                            LinearTermExt10::PointEval {
                                 subtable: M2_H_MID,
                                 point: pt19,
                                 weight: s5,
@@ -11722,56 +10044,56 @@ pub fn verify_full_24l_qwen35_receipt(
                     });
                 }
                 1 => {
-                    let eq_gk = build_eq_table_lsb_ext4(&pt[15..21]);
+                    let eq_gk = build_eq_table_lsb_ext10(&pt[15..21]);
                     let mut terms = Vec::with_capacity(54);
-                    let two = Ext4::from_bb(2);
+                    let two = Ext10::from_bb(2);
                     for g in 0..18 {
-                        let g_bits = bits_to_ext4(g, 5);
-                        terms.push(LinearTermExt4::PointEval {
+                        let g_bits = bits_to_ext10(g, 5);
+                        terms.push(LinearTermExt10::PointEval {
                             subtable: M0_CONV_SILU,
                             point: concat_pts(&[
                                 &pt[..11],
-                                &[Ext4::ZERO, Ext4::ZERO],
+                                &[Ext10::ZERO, Ext10::ZERO],
                                 &pt[11..15],
                                 &g_bits,
                             ]),
                             weight: two.mul(eq_gk[3 * g]),
                         });
-                        terms.push(LinearTermExt4::PointEval {
+                        terms.push(LinearTermExt10::PointEval {
                             subtable: M0_CONV_SILU,
                             point: concat_pts(&[
                                 &pt[..11],
-                                &[Ext4::ONE, Ext4::ZERO],
+                                &[Ext10::ONE, Ext10::ZERO],
                                 &pt[11..15],
                                 &g_bits,
                             ]),
                             weight: two.mul(eq_gk[3 * g + 1]),
                         });
-                        terms.push(LinearTermExt4::PointEval {
+                        terms.push(LinearTermExt10::PointEval {
                             subtable: M0_Y_WY,
                             point: concat_pts(&[&pt[..15], &g_bits]),
                             weight: eq_gk[3 * g + 2],
                         });
                     }
-                    onl_cl[0].push(JointLinearClaimExt4 {
+                    onl_cl[0].push(JointLinearClaimExt10 {
                         terms,
                         rhs: expected_val,
                     });
                 }
                 _ => {
-                    let two = Ext4::from_bb(2);
+                    let two = Ext10::from_bb(2);
                     let (h1, h2, h3) = (pt[9], pt[10], pt[11]);
-                    onl_cl[1].push(JointLinearClaimExt4 {
+                    onl_cl[1].push(JointLinearClaimExt10 {
                         terms: vec![
-                            LinearTermExt4::PointEval {
+                            LinearTermExt10::PointEval {
                                 subtable: M1_Q_RAW,
                                 point: concat_pts(&[&pt[..11], &pt[12..19]]),
-                                weight: two.mul(Ext4::ONE.sub(h3)),
+                                weight: two.mul(Ext10::ONE.sub(h3)),
                             },
-                            LinearTermExt4::PointEval {
+                            LinearTermExt10::PointEval {
                                 subtable: M1_K_RAW,
                                 point: concat_pts(&[&pt[..9], &pt[12..19]]),
-                                weight: two.mul(h3).mul(Ext4::ONE.sub(h2)).mul(Ext4::ONE.sub(h1)),
+                                weight: two.mul(h3).mul(Ext10::ONE.sub(h2)).mul(Ext10::ONE.sub(h1)),
                             },
                         ],
                         rhs: expected_val,
@@ -11790,259 +10112,235 @@ pub fn verify_full_24l_qwen35_receipt(
             ["ss_rms2_sq", "ss_rms2_p4u", "ss_rms2_p2r", "ss_rms2_xrho"],
         ][g_idx];
 
-        // sq:
         {
             let sp = &receipt.sec_sec_proofs[ss_idx];
             ss_idx += 1;
-            let z_sq = tr.squeeze_ext4_vec(b"rmssq_z", mf, true);
-            let sqlo = pull_eval(
+            let z_sq = z_tr.squeeze_ext10_vec(b"rmssq_z", mf, true);
+            let sqlo = pull_init_eval(
                 3,
                 b + RGRP_SQLO,
                 z_sq.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let sqhi = pull_eval(
+            let sqhi = pull_init_eval(
                 3,
                 b + RGRP_SQHI,
                 z_sq.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let rsq = pull_eval(
+            let rsq = pull_init_eval(
                 3,
                 b + RGRP_RSQ,
                 z_sq.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
             let claim = sqlo.add(sqhi.scale_bb(8192)).scale_bb(16).add(rsq);
-            let (rho, ch, term) = verify_gmask_einsum_ext4(claim, mf, 0, &z_sq, &sp.prf, &mut tr)?;
-            tr.absorb_ext4(b"ss_lr", sp.left_at_r);
+            let (rho, ch, term) = check_ein(claim, mf, 0, &z_sq, &sp.prf, &mut ein_cur)?;
             discharge_rms_xin_ver(g_idx, &ch, sp.left_at_r, &mut online_claims);
-            let (ws, wa) = GMaskExt4::build_spec_weights(&gm_specs, specs[0], &ch);
-            online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+            let (ws, wa) = GMaskExt10::build_spec_weights(&gm_specs, specs[0], &ch);
+            online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
                 gm_limb_ids,
                 &ws,
                 sp.prf.gmask_sum,
             ));
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &wa,
                 rho,
-                term.sub(eq_mle_ext4(&z_sq, &ch).mul(sp.left_at_r).mul(sp.left_at_r)),
+                term.sub(eq_mle_ext10(&z_sq, &ch).mul(sp.left_at_r).mul(sp.left_at_r)),
             ));
         }
-        // p4u:
         {
             let sp = &receipt.sec_sec_proofs[ss_idx];
             ss_idx += 1;
-            let z_p4 = tr.squeeze_ext4_vec(b"rmsp4_z", mr, true);
-            let mslo = pull_eval(
+            let z_p4 = z_tr.squeeze_ext10_vec(b"rmsp4_z", mr, true);
+            let mslo = pull_init_eval(
                 3,
                 b + RGRP_MS_LO,
                 z_p4.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let mshi = pull_eval(
+            let mshi = pull_init_eval(
                 3,
                 b + RGRP_MS_HI,
                 z_p4.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let rn = pull_eval(
+            let rn = pull_init_eval(
                 3,
                 b + RGRP_RNORM,
                 z_p4.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
             let claim = mslo.add(mshi.scale_bb(8192)).sub(rn);
-            let (rho, ch, term) = verify_gmask_einsum_ext4(claim, mr, 0, &z_p4, &sp.prf, &mut tr)?;
-            tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-            online_claims[3].push(JointLinearClaimExt4::point_eval(
+            let (rho, ch, term) = check_ein(claim, mr, 0, &z_p4, &sp.prf, &mut ein_cur)?;
+            online_claims[3].push(JointLinearClaimExt10::point_eval(
                 b + RGRP_POW4,
                 ch.clone(),
                 sp.left_at_r,
             ));
-            let um_ev = pull_eval(
+            let um_ev = pull_term_eval(
                 3,
                 b + RGRP_UMS,
                 ch.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut term_cur,
                 &mut online_claims,
             )?;
-            let (ws, wa) = GMaskExt4::build_spec_weights(&gm_specs, specs[1], &ch);
-            online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+            let (ws, wa) = GMaskExt10::build_spec_weights(&gm_specs, specs[1], &ch);
+            online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
                 gm_limb_ids,
                 &ws,
                 sp.prf.gmask_sum,
             ));
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &wa,
                 rho,
-                term.sub(eq_mle_ext4(&z_p4, &ch).mul(sp.left_at_r).mul(um_ev)),
+                term.sub(eq_mle_ext10(&z_p4, &ch).mul(sp.left_at_r).mul(um_ev)),
             ));
         }
-        // p2r:
         {
             let sp = &receipt.sec_sec_proofs[ss_idx];
             ss_idx += 1;
-            let z_p2 = tr.squeeze_ext4_vec(b"rmsp2_z", mr, true);
-            let rm_ev = pull_eval(
+            let z_p2 = z_tr.squeeze_ext10_vec(b"rmsp2_z", mr, true);
+            let rm_ev = pull_init_eval(
                 3,
                 b + RGRP_RMLUT,
                 z_p2.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let hp_ev = pull_eval(
+            let hp_ev = pull_init_eval(
                 3,
                 b + RGRP_HPOW2,
                 z_p2.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let rr_ev = pull_eval(
+            let rr_ev = pull_init_eval(
                 3,
                 b + RGRP_RRHO,
                 z_p2.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
             let claim = rm_ev.add(hp_ev).sub(rr_ev);
-            let (rho, ch, term) = verify_gmask_einsum_ext4(claim, mr, 0, &z_p2, &sp.prf, &mut tr)?;
-            tr.absorb_ext4(b"ss_lr", sp.left_at_r);
-            online_claims[3].push(JointLinearClaimExt4::point_eval(
+            let (rho, ch, term) = check_ein(claim, mr, 0, &z_p2, &sp.prf, &mut ein_cur)?;
+            online_claims[3].push(JointLinearClaimExt10::point_eval(
                 b + RGRP_POW2,
                 ch.clone(),
                 sp.left_at_r,
             ));
-            let rlo = pull_eval(
+            let rlo = pull_term_eval(
                 3,
                 b + RGRP_RHO_LO,
                 ch.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut term_cur,
                 &mut online_claims,
             )?;
-            let rhi = pull_eval(
+            let rhi = pull_term_eval(
                 3,
                 b + RGRP_RHO_HI,
                 ch.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut term_cur,
                 &mut online_claims,
             )?;
             let rho_ev = rlo.add(rhi.scale_bb(4096));
-            let (ws, wa) = GMaskExt4::build_spec_weights(&gm_specs, specs[2], &ch);
-            online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+            let (ws, wa) = GMaskExt10::build_spec_weights(&gm_specs, specs[2], &ch);
+            online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
                 gm_limb_ids,
                 &ws,
                 sp.prf.gmask_sum,
             ));
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &wa,
                 rho,
-                term.sub(eq_mle_ext4(&z_p2, &ch).mul(sp.left_at_r).mul(rho_ev)),
+                term.sub(eq_mle_ext10(&z_p2, &ch).mul(sp.left_at_r).mul(rho_ev)),
             ));
         }
-        // xrho:
         {
             let sp = &receipt.sec_sec_proofs[ss_idx];
             ss_idx += 1;
-            let z_xr = tr.squeeze_ext4_vec(b"rmsxr_z", mf, true);
-            let uq_ev = pull_eval(
+            let z_xr = z_tr.squeeze_ext10_vec(b"rmsxr_z", mf, true);
+            let uq_ev = pull_init_eval(
                 3,
                 b + RGRP_UQ9,
                 z_xr.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
-            let ru_ev = pull_eval(
+            let ru_ev = pull_init_eval(
                 3,
                 b + RGRP_RU,
                 z_xr.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut init_cur,
                 &mut online_claims,
             )?;
             let act_r = eval_rms_group_act_mle(g_idx, &z_xr[cfg.log_d..]);
             let claim = uq_ev.scale_bb(2048).add(ru_ev).sub(act_r.scale_bb(1024));
-            let (rho, ch, term) = verify_gmask_einsum_ext4(claim, mf, 0, &z_xr, &sp.prf, &mut tr)?;
-            tr.absorb_ext4(b"ss_lr", sp.left_at_r);
+            let (rho, ch, term) = check_ein(claim, mf, 0, &z_xr, &sp.prf, &mut ein_cur)?;
             discharge_rms_xin_ver(g_idx, &ch, sp.left_at_r, &mut online_claims);
             let r_row_pt = ch[cfg.log_d..].to_vec();
-            let rlo = pull_eval(
+            let rlo = pull_term_eval(
                 3,
                 b + RGRP_RHO_LO,
                 r_row_pt.clone(),
-                &mut ev_cursor,
-                &mut tr,
+                &mut term_cur,
                 &mut online_claims,
             )?;
-            let rhi = pull_eval(
+            let rhi = pull_term_eval(
                 3,
                 b + RGRP_RHO_HI,
                 r_row_pt,
-                &mut ev_cursor,
-                &mut tr,
+                &mut term_cur,
                 &mut online_claims,
             )?;
             let rho_ev = rlo.add(rhi.scale_bb(4096));
-            let (ws, wa) = GMaskExt4::build_spec_weights(&gm_specs, specs[3], &ch);
-            online_claims[2].push(JointLinearClaimExt4::gmask_sum_claim(
+            let (ws, wa) = GMaskExt10::build_spec_weights(&gm_specs, specs[3], &ch);
+            online_claims[2].push(JointLinearClaimExt10::gmask_sum_claim(
                 gm_limb_ids,
                 &ws,
                 sp.prf.gmask_sum,
             ));
-            online_claims[2].push(JointLinearClaimExt4::hvzk_terminal_weld(
+            online_claims[2].push(JointLinearClaimExt10::hvzk_terminal_weld(
                 Vec::new(),
                 gm_limb_ids,
                 &wa,
                 rho,
-                term.sub(eq_mle_ext4(&z_xr, &ch).mul(sp.left_at_r).mul(rho_ev)),
+                term.sub(eq_mle_ext10(&z_xr, &ch).mul(sp.left_at_r).mul(rho_ev)),
             ));
         }
     }
     debug_assert_eq!(ss_idx, 29);
+    debug_assert_eq!(ein_cur, 64);
 
-    // Step F: Direct Zero-Round Linear Welds (`embed_tokens`, padding guards, `ST_H_IN == ST_H_CARRY`, `h_mid`, `h_out`, RMSNorm, GDN, GQA):
+    // Step F: Direct Zero-Round Linear Welds:
     {
-        let z_dt = tr.squeeze_ext4_vec(b"emb_zdt", 14, true);
-        let h0_ev = pull_eval(
+        let z_dt = z_tr.squeeze_ext10_vec(b"emb_zdt", 14, true);
+        let h0_ev = pull_init_eval(
             2,
             M2_H_CARRY,
-            concat_pts(&[&z_dt, &bits_to_ext4(0, 5)]),
-            &mut ev_cursor,
-            &mut tr,
+            concat_pts(&[&z_dt, &bits_to_ext10(0, 5)]),
+            &mut init_cur,
             &mut online_claims,
         )?;
-        let eq_t = build_eq_table_lsb_ext4(&z_dt[10..14]);
-        let scale_emb_bb = Ext4::from_bb((S_RES / S_W) as u32);
+        let eq_t = build_eq_table_lsb_ext10(&z_dt[10..14]);
+        let scale_emb_bb = Ext10::from_bb((S_RES / S_W) as u32);
         let mut emb_terms = Vec::with_capacity(16);
         for (t, &tid) in receipt.prompt_tokens.iter().enumerate() {
             emb_terms.push((
                 WST_EMBED,
-                concat_pts(&[&z_dt[..10], &bits_to_ext4(tid as usize, 18)]),
+                concat_pts(&[&z_dt[..10], &bits_to_ext10(tid as usize, 18)]),
                 scale_emb_bb.mul(eq_t[t]),
             ));
         }
@@ -12052,19 +10350,19 @@ pub fn verify_full_24l_qwen35_receipt(
         });
     }
     {
-        let z_pad = tr.squeeze_ext4_vec(b"pad_zdt", 14, true);
-        let g_pad = tr.squeeze_ext4(b"pad_gam", true);
+        let z_pad = z_tr.squeeze_ext10_vec(b"pad_zdt", 14, true);
+        let g_pad = z_tr.squeeze_ext10(b"pad_gam", true);
         let mut terms_pad = Vec::with_capacity(22);
-        let mut gp = Ext4::ONE;
+        let mut gp = Ext10::ONE;
         for b_idx in 25..32 {
-            let pt = concat_pts(&[&z_pad, &bits_to_ext4(b_idx, 5)]);
-            terms_pad.push(LinearTermExt4::PointEval {
+            let pt = concat_pts(&[&z_pad, &bits_to_ext10(b_idx, 5)]);
+            terms_pad.push(LinearTermExt10::PointEval {
                 subtable: M2_H_IN,
                 point: pt.clone(),
                 weight: gp,
             });
             gp = gp.mul(g_pad);
-            terms_pad.push(LinearTermExt4::PointEval {
+            terms_pad.push(LinearTermExt10::PointEval {
                 subtable: M2_H_CARRY,
                 point: pt,
                 weight: gp,
@@ -12072,91 +10370,81 @@ pub fn verify_full_24l_qwen35_receipt(
             gp = gp.mul(g_pad);
         }
         for l_idx in 24..32 {
-            let pt = concat_pts(&[&z_pad, &bits_to_ext4(l_idx, 5)]);
-            terms_pad.push(LinearTermExt4::PointEval {
+            let pt = concat_pts(&[&z_pad, &bits_to_ext10(l_idx, 5)]);
+            terms_pad.push(LinearTermExt10::PointEval {
                 subtable: M2_H_MID,
                 point: pt,
                 weight: gp,
             });
             gp = gp.mul(g_pad);
         }
-        online_claims[2].push(JointLinearClaimExt4 {
+        online_claims[2].push(JointLinearClaimExt10 {
             terms: terms_pad,
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
     }
     {
-        let z_weld = tr.squeeze_ext4_vec(b"xlayer_zweld", 19, true);
-        online_claims[2].push(JointLinearClaimExt4 {
+        let z_weld = z_tr.squeeze_ext10_vec(b"xlayer_zweld", 19, true);
+        online_claims[2].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M2_H_IN,
                     point: z_weld.clone(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M2_H_CARRY,
                     point: z_weld,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
     }
     {
-        let z_r1 = tr.squeeze_ext4_vec(b"res1_z", 19, true);
-        let hm_ev = pull_eval(
-            2,
-            M2_H_MID,
-            z_r1.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let eq_zl = build_eq_table_lsb_ext4(&z_r1[14..19]);
+        let z_r1 = z_tr.squeeze_ext10_vec(b"res1_z", 19, true);
+        let hm_ev = pull_init_eval(2, M2_H_MID, z_r1.clone(), &mut init_cur, &mut online_claims)?;
+        let eq_zl = build_eq_table_lsb_ext10(&z_r1[14..19]);
 
-        let hin_val = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"res1_hin", hin_val);
-        let hin_terms: Vec<LinearTermExt4> = (0..24)
-            .map(|l| LinearTermExt4::PointEval {
+        let hin_val = next_init_raw(&mut init_cur)?;
+        let hin_terms: Vec<LinearTermExt10> = (0..24)
+            .map(|l| LinearTermExt10::PointEval {
                 subtable: M2_H_IN,
-                point: concat_pts(&[&z_r1[..14], &bits_to_ext4(l, 5)]),
+                point: concat_pts(&[&z_r1[..14], &bits_to_ext10(l, 5)]),
                 weight: eq_zl[l],
             })
             .collect();
-        online_claims[2].push(JointLinearClaimExt4 {
+        online_claims[2].push(JointLinearClaimExt10 {
             terms: hin_terms,
             rhs: hin_val,
         });
 
-        let gdn_val = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"res1_gdn", gdn_val);
-        let gdn_terms: Vec<LinearTermExt4> = GDN_LAYER_INDICES
+        let gdn_val = next_init_raw(&mut init_cur)?;
+        let gdn_terms: Vec<LinearTermExt10> = GDN_LAYER_INDICES
             .iter()
             .enumerate()
-            .map(|(g, &l)| LinearTermExt4::PointEval {
+            .map(|(g, &l)| LinearTermExt10::PointEval {
                 subtable: M0_ATTN_OUT,
-                point: concat_pts(&[&z_r1[..14], &bits_to_ext4(g, 5)]),
+                point: concat_pts(&[&z_r1[..14], &bits_to_ext10(g, 5)]),
                 weight: eq_zl[l],
             })
             .collect();
-        online_claims[0].push(JointLinearClaimExt4 {
+        online_claims[0].push(JointLinearClaimExt10 {
             terms: gdn_terms,
             rhs: gdn_val,
         });
 
-        let gqa_val = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"res1_gqa", gqa_val);
-        let gqa_terms: Vec<LinearTermExt4> = GQA_LAYER_INDICES
+        let gqa_val = next_init_raw(&mut init_cur)?;
+        let gqa_terms: Vec<LinearTermExt10> = GQA_LAYER_INDICES
             .iter()
             .enumerate()
-            .map(|(q, &l)| LinearTermExt4::PointEval {
+            .map(|(q, &l)| LinearTermExt10::PointEval {
                 subtable: M1_ATTN_OUT,
-                point: concat_pts(&[&z_r1[..14], &bits_to_ext4(q, 3)]),
+                point: concat_pts(&[&z_r1[..14], &bits_to_ext10(q, 3)]),
                 weight: eq_zl[l],
             })
             .collect();
-        online_claims[1].push(JointLinearClaimExt4 {
+        online_claims[1].push(JointLinearClaimExt10 {
             terms: gqa_terms,
             rhs: gqa_val,
         });
@@ -12166,32 +10454,32 @@ pub fn verify_full_24l_qwen35_receipt(
         }
     }
     {
-        let z_r2 = tr.squeeze_ext4_vec(b"res2_z", 19, true);
-        let eq_zl = build_eq_table_lsb_ext4(&z_r2[14..19]);
+        let z_r2 = z_tr.squeeze_ext10_vec(b"res2_z", 19, true);
+        let eq_zl = build_eq_table_lsb_ext10(&z_r2[14..19]);
         let mut terms_r2 = Vec::with_capacity(26);
         for (l, &eq_l) in eq_zl[..24].iter().enumerate() {
-            terms_r2.push(LinearTermExt4::PointEval {
+            terms_r2.push(LinearTermExt10::PointEval {
                 subtable: M2_H_CARRY,
-                point: concat_pts(&[&z_r2[..14], &bits_to_ext4(l + 1, 5)]),
+                point: concat_pts(&[&z_r2[..14], &bits_to_ext10(l + 1, 5)]),
                 weight: eq_l,
             });
         }
-        terms_r2.push(LinearTermExt4::PointEval {
+        terms_r2.push(LinearTermExt10::PointEval {
             subtable: M2_H_MID,
             point: z_r2.clone(),
-            weight: Ext4::ONE.neg(),
+            weight: Ext10::ONE.neg(),
         });
-        terms_r2.push(LinearTermExt4::PointEval {
+        terms_r2.push(LinearTermExt10::PointEval {
             subtable: M2_MLP_OUT,
             point: z_r2,
-            weight: Ext4::ONE.neg(),
+            weight: Ext10::ONE.neg(),
         });
-        online_claims[2].push(JointLinearClaimExt4 {
+        online_claims[2].push(JointLinearClaimExt10 {
             terms: terms_r2,
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
     }
-    let half_ext = Ext4::from_bb(INV2_BB);
+    let half_ext = Ext10::from_bb(INV2_BB);
     for (g_idx, cfg) in RMS_CFGS.iter().enumerate() {
         let b = cfg.grp * RGRP_STRIDE;
         let mb = cfg.log_d - 4 + cfg.m_row;
@@ -12199,205 +10487,243 @@ pub fn verify_full_24l_qwen35_receipt(
         let n_blk = 1u32 << (cfg.log_d - 4);
         let div_ms = (1u32 << cfg.log_d) / 32;
 
-        let z_kr = tr.squeeze_ext4_vec(b"rmsb_z", mb, true);
+        let z_kr = z_tr.squeeze_ext10_vec(b"rmsb_z", mb, true);
         let z_sq_half = concat_pts(&[&[half_ext; 4], &z_kr]);
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_SQLO,
                     point: z_sq_half.clone(),
-                    weight: Ext4::from_bb(16),
+                    weight: Ext10::from_bb(16),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_SQHI,
                     point: z_sq_half,
-                    weight: Ext4::from_bb(16 * 8192),
+                    weight: Ext10::from_bb(16 * 8192),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_LO,
                     point: z_kr.clone(),
-                    weight: Ext4::from_bb(32).neg(),
+                    weight: Ext10::from_bb(32).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_HI,
                     point: z_kr.clone(),
-                    weight: Ext4::from_bb(32 * 8192).neg(),
+                    weight: Ext10::from_bb(32 * 8192).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RB128,
                     point: z_kr,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
 
-        let z_ms = tr.squeeze_ext4_vec(b"rmsms_z", mr, true);
+        let z_ms = z_tr.squeeze_ext10_vec(b"rmsms_z", mr, true);
         let halfs_k = vec![half_ext; cfg.log_d - 4];
         let z_b_half = concat_pts(&[&halfs_k, &z_ms]);
         let act_r = eval_rms_group_act_mle(g_idx, &z_ms);
-        online_claims[3].push(JointLinearClaimExt4 {
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_LO,
                     point: z_b_half.clone(),
-                    weight: Ext4::from_bb(n_blk),
+                    weight: Ext10::from_bb(n_blk),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_B128_HI,
                     point: z_b_half,
-                    weight: Ext4::from_bb(n_blk * 8192),
+                    weight: Ext10::from_bb(n_blk * 8192),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_MS_LO,
                     point: z_ms.clone(),
-                    weight: Ext4::from_bb(div_ms).neg(),
+                    weight: Ext10::from_bb(div_ms).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_MS_HI,
                     point: z_ms.clone(),
-                    weight: Ext4::from_bb(div_ms * 8192).neg(),
+                    weight: Ext10::from_bb(div_ms * 8192).neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RMS,
                     point: z_ms,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
             rhs: act_r.scale_bb(div_ms).neg(),
         });
 
-        let z_dr = tr.squeeze_ext4_vec(b"rmsdr_z", mr, true);
-        online_claims[3].push(JointLinearClaimExt4 {
+        let z_dr = z_tr.squeeze_ext10_vec(b"rmsdr_z", mr, true);
+        online_claims[3].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_POW2,
                     point: z_dr.clone(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_RRHO,
                     point: z_dr.clone(),
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: b + RGRP_DIFF_RHO,
                     point: z_dr,
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ONE,
+            rhs: Ext10::ONE,
         });
     }
     {
-        let z13 = tr.squeeze_ext4_vec(b"spin_z", 13, true);
-        let spin_ev = pull_eval(
-            0,
-            M0_SP_IN,
-            z13.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let a_ev = pull_eval(
-            0,
-            M0_A_PROJ,
-            z13.clone(),
-            &mut ev_cursor,
-            &mut tr,
-            &mut online_claims,
-        )?;
-        let dt_ev = next_raw_ev(&mut ev_cursor)?;
-        tr.absorb_ext4(b"spin_dt", dt_ev);
+        let z13 = z_tr.squeeze_ext10_vec(b"spin_z", 13, true);
+        let spin_ev = pull_init_eval(0, M0_SP_IN, z13.clone(), &mut init_cur, &mut online_claims)?;
+        let a_ev = pull_init_eval(0, M0_A_PROJ, z13.clone(), &mut init_cur, &mut online_claims)?;
+        let dt_ev = next_init_raw(&mut init_cur)?;
         let dt_pt = concat_pts(&[&z13[..4], &z13[8..13]]);
         weight_claims.push(PublicWeightClaim24L::point_eval(WST_GDN_DT, dt_pt, dt_ev));
         if spin_ev != a_ev.add(dt_ev) {
             return Err("GDN SP_IN == A_PROJ + DT_BIAS failed".into());
         }
 
-        let z_gd = tr.squeeze_ext4_vec(b"gmd_z", 13, true);
+        let z_gd = z_tr.squeeze_ext10_vec(b"gmd_z", 13, true);
         let (zh, zj, zg) = (&z_gd[..4], &z_gd[4..8], &z_gd[8..13]);
-        let eq_zj = build_eq_table_lsb_ext4(zj);
-        let d_terms: Vec<LinearTermExt4> = (0..16)
+        let eq_zj = build_eq_table_lsb_ext10(zj);
+        let d_terms: Vec<LinearTermExt10> = (0..16)
             .map(|j| {
-                let jb = bits_to_ext4(j, 4);
-                LinearTermExt4::PointEval {
+                let jb = bits_to_ext10(j, 4);
+                LinearTermExt10::PointEval {
                     subtable: M0_GAMMA,
                     point: concat_pts(&[zh, &jb, &jb, zg]),
                     weight: eq_zj[j],
                 }
             })
             .collect();
-        online_claims[0].push(JointLinearClaimExt4 {
+        online_claims[0].push(JointLinearClaimExt10 {
             terms: d_terms,
             rhs: eval_lt_const_mle(zg, NUM_GDN_LAYERS).scale_bb(512),
         });
     }
     {
-        let z10 = tr.squeeze_ext4_vec(b"smrow_z", 10, true);
+        let z10 = z_tr.squeeze_ext10_vec(b"smrow_z", 10, true);
         let z14_half = concat_pts(&[&[half_ext; 4], &z10]);
-        online_claims[1].push(JointLinearClaimExt4 {
-            terms: vec![LinearTermExt4::PointEval {
+        online_claims[1].push(JointLinearClaimExt10 {
+            terms: vec![LinearTermExt10::PointEval {
                 subtable: M1_SEL_MAX,
                 point: z14_half.clone(),
-                weight: Ext4::from_bb(16),
+                weight: Ext10::from_bb(16),
             }],
             rhs: eval_lt_const_mle(&z10[7..10], NUM_GQA_LAYERS),
         });
-        online_claims[1].push(JointLinearClaimExt4 {
+        online_claims[1].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_E_SM,
                     point: z14_half,
-                    weight: Ext4::from_bb(16),
+                    weight: Ext10::from_bb(16),
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM,
                     point: z10.clone(),
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
-            rhs: Ext4::ZERO,
+            rhs: Ext10::ZERO,
         });
-        online_claims[1].push(JointLinearClaimExt4 {
+        online_claims[1].push(JointLinearClaimExt10 {
             terms: vec![
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM,
                     point: z10.clone(),
-                    weight: Ext4::ONE,
+                    weight: Ext10::ONE,
                 },
-                LinearTermExt4::PointEval {
+                LinearTermExt10::PointEval {
                     subtable: M1_Z_SM_M1,
                     point: z10.clone(),
-                    weight: Ext4::ONE.neg(),
+                    weight: Ext10::ONE.neg(),
                 },
             ],
             rhs: eval_lt_const_mle(&z10[7..10], NUM_GQA_LAYERS),
         });
     }
 
-    if ev_cursor != receipt.linear_point_evals.len() {
+    if init_cur != init_slice.len() || term_cur != term_slice.len() {
         return Err("unused linear_point_evals entries in receipt".into());
     }
 
-    // Step G: Verify `WeightModelRoot24L` WHIR opening + 4-Matrix Online ZK WHIR Batch opening!
-    verify_public_weight_whir_24l(
+    tr.add_oracle_calls(z_tr.oracle_calls() - base_z_oracle);
+    absorb_terminal_einsum_batch(
+        &mut tr,
+        term_slice,
+        &receipt.weight_matmul_proofs,
+        &receipt.sec_sec_proofs,
+    );
+
+    // Step G: Verify `WeightModelRoot24L` WHIR opening + 4-Matrix Joint Online ZK WHIR Batch!
+    let pub_merkle_h = verify_public_weight_whir_24l(
         &receipt.model_root.weight_whir_root,
         &pub_w_shape,
         &weight_claims,
         &receipt.weight_whir_proof,
         &mut tr,
     )?;
-    verify_whir_batch_ext4(
-        &[
-            (&receipt.online_roots[0], &shapes[0], &online_claims[0]),
-            (&receipt.online_roots[1], &shapes[1], &online_claims[1]),
-            (&receipt.online_roots[2], &shapes[2], &online_claims[2]),
-            (&receipt.online_roots[3], &shapes[3], &online_claims[3]),
+    let onl_merkle_h = verify_online_whir_batch_24l(
+        &receipt.online_tree_nonce,
+        &receipt.online_joint_root,
+        &shapes,
+        [
+            &online_claims[0],
+            &online_claims[1],
+            &online_claims[2],
+            &online_claims[3],
         ],
-        ONLINE_WHIR_T_QUERIES,
         &receipt.online_whir_proof,
         &mut tr,
     )?;
+
+    // Enforce Composed `[CDHZ25]` / `[DKT26]` Soundness Invariants (`>= 265`b RBR, `>= 128`b QROM, `k < 512`, `q_V + k <= 32768`):
+    let actual_rounds = tr.interactive_rounds();
+    if actual_rounds != FULL_24L_EXPECTED_INTERACTIVE_ROUNDS || actual_rounds >= 512 {
+        return Err(format!(
+            "unexpected Fiat-Shamir interactive round count {actual_rounds} (expected {FULL_24L_EXPECTED_INTERACTIVE_ROUNDS} < 512)"
+        ));
+    }
+    let q_verifier = tr.oracle_calls() + pub_merkle_h + onl_merkle_h;
+    if q_verifier + actual_rounds > 32_768 {
+        return Err(format!(
+            "verifier random-oracle query budget q_V + k = {} > 32768",
+            q_verifier + actual_rounds
+        ));
+    }
+    let total_online_claims: usize = online_claims.iter().map(|v| v.len()).sum();
+    let range_dims: Vec<(usize, usize)> = range_plans.iter().map(|p| (p.m_wit, p.m_tab)).collect();
+    let lut_dims_and_cols = [
+        (23usize, 15usize, 2usize),
+        (19, 15, 2),
+        (15, 15, 2),
+        (15, 15, 2),
+        (17, 17, 5),
+    ];
+    let es_rounds: Vec<usize> = gm_specs.iter().map(|s| s.num_rounds).collect();
+    let summary = compute_full_24l_composed_soundness(
+        &range_dims,
+        &lut_dims_and_cols,
+        &es_rounds,
+        weight_claims.len(),
+        total_online_claims,
+        actual_rounds,
+    );
+    if summary.composed_union_rbr_bits < 265_000
+        || summary.worst_round_rbr_bits < 265_000
+        || summary.qrom_work_bits < 128_000
+        || summary.classical_work_bits < 190_000
+    {
+        return Err(format!(
+            "ZK1 composed soundness budget violation: {summary:?}"
+        ));
+    }
+
     Ok(())
 }
